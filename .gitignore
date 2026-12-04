@@ -1,0 +1,16 @@
+# 本地运行配置与个人数据（不上传到公开仓库）
+快捷启动器.ini
+快捷启动器.库.txt
+快捷启动器.别名.txt
+快捷方式/
+
+# 构建产物与发行包（发行包请通过 GitHub Releases 发布）
+快捷启动器.exe
+release/
+
+# 临时文件
+*.log
+*.tmp
+*.bak
+Thumbs.db
+desktop.ini
