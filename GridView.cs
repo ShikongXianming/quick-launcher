@@ -45,6 +45,7 @@ namespace QuickLaunch
         private PointF _ptr;
         private bool _hasPtr;
         private bool _gridFocus;
+        private bool _kbdNav;
 
         private readonly Anim _bar = new Anim(0.35f);
 
@@ -184,10 +185,10 @@ namespace QuickLaunch
             return new Rectangle(left + col * (_tw + _gap), _pad + row * (_th + _gap) - ScrollOffset, _tw, _th);
         }
 
-        private Rectangle DispRect(int index)   // 含弹簧放大/阴影/上浮/焦点环的安全重绘区
+        private Rectangle DispRect(int index)   // 含弹簧放大/阴影/上浮/主色光晕的安全重绘区（彻底防裁切）
         {
             Rectangle r = CardRect(index);
-            int m = Tok.Px(14);
+            int m = Tok.Px(26);
             return Rectangle.Inflate(r, m, m);
         }
 
@@ -217,9 +218,9 @@ namespace QuickLaunch
             }
             else if (idx == _hover)
             {
-                fx.Scale.To(1.032f, true);
-                fx.Lift.To(-3.0f, true);
-                fx.IconScale.To(1.06f, true);
+                fx.Scale.To(1.042f, true);
+                fx.Lift.To(-3.8f, true);
+                fx.IconScale.To(1.075f, true);
             }
             else
             {
@@ -240,23 +241,26 @@ namespace QuickLaunch
             {
                 int prev = _hover;
                 _hover = idx;
+                _kbdNav = false;
                 if (prev >= 0 && prev < _fx.Count)
                 {
                     _fx[prev].Hover.To(0f, Tok.DurHover, Ease.Standard);
                     UpdateCellSpring(prev);
+                    Invalidate(DispRect(prev));
                 }
                 if (_hover >= 0)
                 {
-                    _fx[_hover].Hover.To(1f, Tok.DurHover, Ease.Standard);
+                    _fx[_hover].Hover.To(1f, Tok.DurHover, Ease.Pop);
                     UpdateCellSpring(_hover);
                     SetSelected(_hover, false);
+                    Invalidate(DispRect(_hover));
                 }
                 Cursor = idx >= 0 ? Cursors.Hand : Cursors.Default;
                 ShowBar(true);
             }
             else if (_hover >= 0)
             {
-                // 刷新当前悬停卡片的光标折射高光
+                // 刷新当前悬停卡片的光标折射高光与流光边
                 Invalidate(DispRect(_hover));
             }
         }
@@ -370,6 +374,7 @@ namespace QuickLaunch
 
         public void SelectFirst()
         {
+            _kbdNav = false;
             SetSelected(_items.Count > 0 ? 0 : -1, true);
             EnsureVisible(_selected);
         }
@@ -377,6 +382,7 @@ namespace QuickLaunch
         public void MoveSelection(int dx, int dy)
         {
             if (_items.Count == 0) return;
+            _kbdNav = true;
             if (_selected < 0) { SetSelected(0, true); EnsureVisible(0); return; }
             int col = _selected % _cols, row = _selected / _cols;
             col += dx; row += dy;
@@ -418,10 +424,12 @@ namespace QuickLaunch
         // ------------------------------------------------------------ 动画 ---
         public override bool FxStep(long now)
         {
+            bool scrolled = false;
             bool changed = false;
             if (_scroll.Step(now))
             {
                 Invalidate(ClientRectangle);
+                scrolled = true;
                 changed = true;
             }
             for (int i = 0; i < _fx.Count; i++)
@@ -434,7 +442,8 @@ namespace QuickLaunch
                 if (_fx[i].Ripple.Step(now)) c = true;
                 if (c)
                 {
-                    if (!changed) Invalidate(DispRect(i));
+                    // 每张正在动效中的卡片都必须独立标记重绘，绝不可因上一张卡片已触发 changed 而跳过！
+                    if (!scrolled) Invalidate(DispRect(i));
                     changed = true;
                 }
             }
@@ -468,12 +477,16 @@ namespace QuickLaunch
             int first = Math.Max(0, firstRow * _cols);
             int last = Math.Min(_items.Count - 1, (lastRow + 1) * _cols - 1);
 
+            // 先绘普通卡片，最后顶层绘制当前悬停卡片，保证微放大与环境光晕浮于邻卡之上永不被裁
+            int deferHover = -1;
             for (int i = first; i <= last; i++)
             {
                 Rectangle disp = DispRect(i);
                 if (!disp.IntersectsWith(clip)) continue;
+                if (i == _hover) { deferHover = i; continue; }
                 PaintCell(g, i);
             }
+            if (deferHover >= 0) PaintCell(g, deferHover);
 
             PaintBar(g);
         }
@@ -493,41 +506,48 @@ namespace QuickLaunch
                 Math.Max(8, baseRect.Width + dw * 2), Math.Max(8, baseRect.Height + dh * 2));
 
             bool sel = (i == _selected);
+            bool showKeySel = sel && _kbdNav && _gridFocus && i != _hover;
             int cardRad = Tok.Px(16);
+            Color glowTone = it.GlowColor.IsEmpty ? Color.White : it.GlowColor;
 
-            // 1) 超透连续圆角（Squircle）液态玻璃卡片
+            // 1) 超透连续圆角（Squircle）液态玻璃卡片：悬停时融入图标主色微光与柔亮抬升，绝无刺眼蓝框
+            float elev = Math.Max(hov, showKeySel ? 0.55f : 0f);
             float topA, botA;
             if (Tok.P.IsDark)
             {
-                topA = (sel ? 0.17f : 0.11f) + 0.06f * hov;
-                botA = (sel ? 0.06f : 0.025f) + 0.03f * hov;
+                topA = 0.105f + 0.115f * elev;
+                botA = 0.024f + 0.055f * elev;
             }
             else
             {
-                topA = (sel ? 0.62f : 0.46f) + 0.14f * hov;
-                botA = (sel ? 0.28f : 0.16f) + 0.10f * hov;
+                topA = 0.44f + 0.24f * elev;
+                botA = 0.16f + 0.16f * elev;
             }
 
-            Color glassTint = sel ? Tok.Mix(Color.White, Tok.P.AccentRing, Tok.P.IsDark ? 0.22f : 0.14f) : Color.White;
+            Color glassTint = elev > 0.01f
+                ? Tok.Mix(Color.White, glowTone, (Tok.P.IsDark ? 0.18f : 0.10f) * elev)
+                : Color.White;
             bool ptrIn = _hasPtr && i == _hover;
             Tok.LiquidGlass(g, card, cardRad, true, topA, botA, glassTint,
-                Tok.G.ShadowLevel, Tok.G.ShadowAlpha * (0.65f + 0.65f * hov),
-                ptrIn, _ptr, hov);
+                Tok.G.ShadowLevel, Tok.G.ShadowAlpha * (0.60f + 0.85f * elev),
+                ptrIn, _ptr, hov * 1.15f);
 
-            // 2) 点击玻璃涟漪 + 选中光环
+            // 2) 点击玻璃涟漪 + 高级 Apple 液态结晶流光边缘（光标跟随折射高光，彻底取代蓝色条带）
             using (GraphicsPath cardPath = Tok.Squircle(card, cardRad))
             {
                 if (fx.Ripple.Active) Tok.DrawRipple(g, cardPath, card, fx.Ripple);
             }
 
-            if (sel)
+            if (hov > 0.01f)
             {
-                Tok.StrokeSquircle(g, card, cardRad, Tok.Alpha(Tok.P.AccentRing, 0.90f), Math.Max(1.5f, Tok.Pf(1.6f)));
-                if (_gridFocus)
-                {
-                    Rectangle ring = Rectangle.Inflate(card, Tok.Px(2), Tok.Px(2));
-                    Tok.StrokeSquircle(g, ring, cardRad + Tok.Px(2), Tok.Alpha(Tok.P.AccentRing, 0.35f), Math.Max(1.5f, Tok.Pf(2f)));
-                }
+                PointF rimPt = ptrIn ? _ptr : new PointF(card.X + card.Width * 0.5f, card.Y + card.Height * 0.15f);
+                Tok.DrawDirectionalRim(g, card, cardRad, true, rimPt, hov, glowTone);
+            }
+            else if (showKeySel)
+            {
+                // 仅键盘方向键导航时显示低调的珍珠白液态细光环
+                Color keyRim = Tok.Alpha(Color.White, Tok.P.IsDark ? 0.56f : 0.92f);
+                Tok.StrokeSquircle(g, card, cardRad, keyRim, Math.Max(1.25f, Tok.Pf(1.4f)));
             }
 
             // 3) 连续圆角放大图标 + 主色环境光晕（抗锯齿 TextureBrush 连续圆角裁剪，零锯齿、零切缝）
@@ -541,34 +561,45 @@ namespace QuickLaunch
             Color haloColor = it.GlowColor.IsEmpty ? Tok.P.AccentRing : it.GlowColor;
             Tok.DrawHalo(g, iconBox, haloColor, 0.32f + 0.48f * hov);
 
-            if (it.Icon != null)
+            Bitmap iconBmp = it.Icon;
+            bool drewIcon = false;
+            if (iconBmp != null)
             {
-                using (GraphicsPath sq = Tok.Squircle(iconBox, iconRad))
-                using (TextureBrush tb = new TextureBrush(it.Icon, WrapMode.Clamp))
+                try
                 {
-                    tb.TranslateTransform(iconBox.X, iconBox.Y);
-                    tb.ScaleTransform(iconBox.Width / (float)Math.Max(1, it.Icon.Width),
-                                      iconBox.Height / (float)Math.Max(1, it.Icon.Height));
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    g.FillPath(tb, sq);
-
-                    // 图标表面微妙顶光质感
-                    if (!Tok.G.Opaque)
+                    int iw = iconBmp.Width;
+                    int ih = iconBmp.Height;
+                    if (iw > 0 && ih > 0)
                     {
-                        using (LinearGradientBrush gloss = new LinearGradientBrush(
-                            new Point(iconBox.X, iconBox.Y), new Point(iconBox.X, iconBox.Bottom),
-                            Tok.Alpha(Color.White, 0.22f), Tok.Alpha(Color.White, 0f)))
+                        using (GraphicsPath sq = Tok.Squircle(iconBox, iconRad))
+                        using (TextureBrush tb = new TextureBrush(iconBmp, WrapMode.Clamp))
                         {
-                            ColorBlend cb = new ColorBlend(3);
-                            cb.Colors = new Color[] { Tok.Alpha(Color.White, 0.20f), Tok.Alpha(Color.White, 0f), Tok.Alpha(Color.Black, 0.08f) };
-                            cb.Positions = new float[] { 0f, 0.45f, 1f };
-                            gloss.InterpolationColors = cb;
-                            g.FillPath(gloss, sq);
+                            tb.TranslateTransform(iconBox.X, iconBox.Y);
+                            tb.ScaleTransform(iconBox.Width / (float)iw, iconBox.Height / (float)ih);
+                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g.FillPath(tb, sq);
+
+                            // 图标表面微妙顶光质感
+                            if (!Tok.G.Opaque)
+                            {
+                                using (LinearGradientBrush gloss = new LinearGradientBrush(
+                                    new Point(iconBox.X, iconBox.Y), new Point(iconBox.X, iconBox.Bottom),
+                                    Tok.Alpha(Color.White, 0.22f), Tok.Alpha(Color.White, 0f)))
+                                {
+                                    ColorBlend cb = new ColorBlend(3);
+                                    cb.Colors = new Color[] { Tok.Alpha(Color.White, 0.20f), Tok.Alpha(Color.White, 0f), Tok.Alpha(Color.Black, 0.08f) };
+                                    cb.Positions = new float[] { 0f, 0.45f, 1f };
+                                    gloss.InterpolationColors = cb;
+                                    g.FillPath(gloss, sq);
+                                }
+                            }
                         }
+                        drewIcon = true;
                     }
                 }
+                catch { drewIcon = false; }
             }
-            else
+            if (!drewIcon)
             {
                 PaintKindGlyph(g, iconBox, iconRad, it.Kind);
             }

@@ -42,11 +42,11 @@ namespace QuickLaunch
             public Rectangle Rect;
             public string Text;
             public Font Font;
-            public Color Color;
+            public bool Muted;
             public TextFormatFlags Flags;
-            public StaticText(Rectangle r, string text, Font font, Color color, TextFormatFlags flags)
+            public StaticText(Rectangle r, string text, Font font, bool muted, TextFormatFlags flags)
             {
-                Rect = r; Text = text; Font = font; Color = color; Flags = flags;
+                Rect = r; Text = text; Font = font; Muted = muted; Flags = flags;
             }
         }
 
@@ -272,7 +272,8 @@ namespace QuickLaunch
 
         private void AddLabel(string text, Font font, Color color, Rectangle rect, TextFormatFlags flags)
         {
-            _texts.Add(new StaticText(rect, text, font, color, flags));
+            bool muted = (color == Tok.P.TextMuted || color == Tok.P.TextSecondary);
+            _texts.Add(new StaticText(rect, text, font, muted, flags));
         }
 
         private PCheck MakeToggle(string text, bool val, int x, int y, int w)
@@ -423,10 +424,10 @@ namespace QuickLaunch
             {
                 if (_syncing) return;
                 _cfg.Appearance = (Appearance)_segApp.SelectedIndex;
-                _main.SaveNow();
-                _main.ApplyThemeFromConfig();
-                if (IsHandleCreated && !IsDisposed)
-                    BeginInvoke((MethodInvoker)delegate { if (!IsDisposed) RebuildAfterTheme(); });
+                _main.ScheduleSave();
+                _main.ApplyThemeFromConfigSmooth();
+                // 原地无损换肤：绝不销毁重建 _segApp，让弹簧滑块保持 60fps 丝滑连贯！
+                RebuildAfterTheme();
             };
             AddCtrl(_segApp);
 
@@ -912,7 +913,8 @@ namespace QuickLaunch
             for (int i = 0; i < _texts.Count; i++)
             {
                 StaticText st = _texts[i];
-                TextRenderer.DrawText(g, st.Text, st.Font, st.Rect, st.Color, st.Flags);
+                Color c = st.Muted ? Tok.P.TextMuted : Tok.P.TextPrimary;
+                TextRenderer.DrawText(g, st.Text, st.Font, st.Rect, c, st.Flags);
             }
 
             // 1) 左侧导航弹簧高亮胶囊 + 导航项
@@ -1223,13 +1225,22 @@ namespace QuickLaunch
         }
 
         // ------------------------------------------------------------ 同步与动作 ---
+        // 原地无损切换浅色/深色：保留所有活动控件与其正在运行的弹簧动画，彻底消除切换外观时的卡顿断层
         public void RebuildAfterTheme()
         {
             try
             {
                 BackColor = Tok.P.CanvasBg;
-                BuildActivePage();
-                ApplyRoundedRegion();
+                RebuildLayer();
+                for (int i = 0; i < _pageControls.Count; i++)
+                {
+                    PFxControl c = _pageControls[i] as PFxControl;
+                    if (c != null)
+                    {
+                        c.Backdrop = Tok.PopupSolid;
+                        c.ApplyTheme();
+                    }
+                }
                 if (!_closing && Visible) Opacity = TargetPopupOpacity();
                 Invalidate(true);
             }

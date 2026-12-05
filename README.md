@@ -1,4 +1,4 @@
-# 快捷启动器（QuickLauncher v2.0.0）
+# 快捷启动器（QuickLauncher v2.1.0）
 
 一款轻量、丝滑、采用 **Apple 液态玻璃（Liquid Glass）** 视觉与弹簧物理动效的 Windows 快捷方式整合面板。  
 **一个窗口看全部，打几个字母回车即开**；纯 C# / `.NET Framework 4.x` 零外部依赖构建，单文件仅约 230 KB。

@@ -45,8 +45,12 @@ namespace QuickLaunch
         private NotifyIcon _tray;
         private PContextMenu _glassMenu;
         private System.Windows.Forms.Timer _saveTimer;
+        private System.Windows.Forms.Timer _dwmTimer;
         private AutoWatch _watcher;
         private Image _appIcon;
+        private Dictionary<string, CachedFileStamp> _cachedStamps;
+        private bool _cacheHitOnStart;
+        private int _scanGen;
 
         private readonly Anim _winFade = new Anim(1f);
         private bool _hidingToTray;
@@ -83,7 +87,9 @@ namespace QuickLaunch
             BackColor = Tok.P.CanvasBg;
             Font = Tok.FBody;
             SetStyle(ControlStyles.OptimizedDoubleBuffer, true);
-            Opacity = _bornHidden ? 0.0 : (Fx.ReducedMotion ? TargetWindowOpacity() : 0.0);
+            // 冷启动直显（零淡入等待），追求最快首屏呈现速度
+            Opacity = _bornHidden ? 0.0 : TargetWindowOpacity();
+            _winFade.Jump(_bornHidden ? 0f : 1f);
             MinimumSize = new Size(Tok.Px(680), Tok.Px(480));
             // WinW/WinH 存的是客户区尺寸：旧版存的是外框尺寸，这里当作客户区用是安全的，
             // 关键是保存端也改存客户区，否则每次启动都会"长大"一圈（外框→客户区的尺寸漂移）。
@@ -107,7 +113,7 @@ namespace QuickLaunch
             BuildTopBar();
             BuildGrid();
             BuildStatusBar();
-            LoadItems();
+            LoadItemsFast();
 
             KeyDown += OnFormKeyDown;
             FormClosing += OnClosing;
@@ -118,23 +124,7 @@ namespace QuickLaunch
                 if (!_fxRegistered) { Fx.Register(this); _fxRegistered = true; }
                 LayoutShell();
                 RegisterHotkey();
-                if (!_cfg.InitialSyncDone && FpsProbePath == null)
-                {
-                    int synced = AutoWatch.RunInitialSync(_cfg);
-                    if (synced > 0)
-                    {
-                        LoadItems();
-                        Toast("已自动整合 " + synced + " 个本机软件快捷方式");
-                    }
-                }
-                LoadIconsChunked();          // 句柄已建好：开始分批填图标
-                if (FpsProbePath == null)
-                {
-                    _watcher = new AutoWatch(this);
-                    RestartWatcher();
-                }
-                if (ShowSettingsOnStart) ToggleSettings();
-                if (FpsProbePath != null) StartFpsProbe();
+                if (!_bornHidden && !ShowSettingsOnStart) _search.Focus();
                 if (_bornHidden)
                 {
                     BeginInvoke((MethodInvoker)delegate
@@ -143,10 +133,17 @@ namespace QuickLaunch
                         Opacity = TargetWindowOpacity();
                     });
                 }
+                if (ShowSettingsOnStart) ToggleSettings();
+                if (FpsProbePath != null) StartFpsProbe();
+
+                // 后台轻量校验缓存与目录变化（零阻塞主线程，有变动才增量刷新并更新缓存）
+                if (FpsProbePath == null)
+                {
+                    StartStartupBackgroundTasks();
+                }
                 else
                 {
-                    FadeInWindow();
-                    if (!ShowSettingsOnStart) _search.Focus();   // 打开设置时别把焦点抢回来，否则浮层立刻因失焦关闭
+                    LoadIconsChunked();
                 }
             };
             BuildTray();
@@ -368,7 +365,7 @@ namespace QuickLaunch
             int titleW = TextRenderer.MeasureText(_topBar.TitleText, Tok.FHeadingM).Width + Tok.Px(8);
             int x = pad + iconSize + Tok.Px(10) + titleW + Tok.Px(16);
 
-            int dockH = Tok.Px(36);
+            int dockH = Tok.Px(40);
             int dockW = _dock.PreferredWidth();
             int dockX = ClientSize.Width - pad - dockW;
             _dock.SetBounds(dockX, (topH - dockH) / 2, dockW, dockH);
@@ -382,11 +379,130 @@ namespace QuickLaunch
         }
 
         // ---------------------------------------------------------- 数据 ---
+        // 启动零阻塞秒开：直接加载本地二进制快照 + 已解码图标（< 10ms）
+        private void LoadItemsFast()
+        {
+            List<AppItem> cached;
+            Dictionary<string, CachedFileStamp> stamps;
+            if (QuickCache.TryLoad(_cfg, _iconSizePx, out cached, out stamps) && cached != null)
+            {
+                _all = cached;
+                _cachedStamps = stamps;
+                _cacheHitOnStart = true;
+                ApplyFilter();
+                return;
+            }
+            _cacheHitOnStart = false;
+            _cachedStamps = null;
+            _all = new List<AppItem>();
+            ApplyFilter();
+        }
+
+        private void StartStartupBackgroundTasks()
+        {
+            _watcher = new AutoWatch(this);
+            RestartWatcher();
+
+            bool needInitialSync = !_cfg.InitialSyncDone;
+            bool cacheHit = _cacheHitOnStart;
+            Dictionary<string, CachedFileStamp> stamps = _cachedStamps;
+            int size = _iconSizePx;
+
+            Thread bg = new Thread(delegate()
+            {
+                try
+                {
+                    int synced = 0;
+                    if (needInitialSync)
+                        synced = AutoWatch.RunInitialSync(_cfg);
+
+                    bool dirty = !cacheHit || synced > 0 || QuickCache.HasDirectoryChanged(_cfg, stamps);
+                    if (!dirty)
+                    {
+                        // 目录与缓存完全一致：检查是否还有自定义项缺图标即可
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            try { BeginInvoke((MethodInvoker)delegate { if (!IsDisposed) LoadIconsChunked(); }); }
+                            catch { }
+                        }
+                        return;
+                    }
+
+                    // 后台 STA 线程执行扫描 + 增量图标提取，不卡顿主窗口一毫秒
+                    ScanAndApplyOnBackgroundSta(stamps, size, synced > 0 ? "已自动整合 " + synced + " 个本机软件快捷方式" : null);
+                }
+                catch { }
+            });
+            bg.SetApartmentState(ApartmentState.STA);
+            bg.IsBackground = true;
+            bg.Start();
+        }
+
+        private void ScanAndApplyOnBackgroundSta(Dictionary<string, CachedFileStamp> reusableStamps, int size, string toastAfter)
+        {
+            int gen = Interlocked.Increment(ref _scanGen);
+            List<AppItem> fresh = Scanner.Scan(_cfg);
+
+            // 复用未变动文件的已缓存图标，只对新增/修改项提取图标
+            for (int i = 0; i < fresh.Count; i++)
+            {
+                if (gen != _scanGen || IsDisposed) return;
+                AppItem it = fresh[i];
+                if (!it.IsCustom && reusableStamps != null && !string.IsNullOrEmpty(it.LinkPath))
+                {
+                    CachedFileStamp st;
+                    if (reusableStamps.TryGetValue(it.LinkPath, out st) && st.Item != null && st.Item.Icon != null)
+                    {
+                        try
+                        {
+                            FileInfo fi = new FileInfo(it.LinkPath);
+                            if (fi.Exists && fi.LastWriteTimeUtc.Ticks == st.WriteTicks && fi.Length == st.Length)
+                            {
+                                it.Icon = st.Item.Icon;
+                                it.GlowColor = st.Item.GlowColor;
+                                continue;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                try
+                {
+                    it.Icon = Icons.For(it, size);
+                    if (it.Icon != null && it.GlowColor.IsEmpty)
+                        it.GlowColor = Icons.DominantColor(it.Icon);
+                }
+                catch { }
+            }
+
+            if (gen != _scanGen || IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate
+                {
+                    if (gen != _scanGen || IsDisposed) return;
+                    _all = fresh;
+                    _cachedStamps = null;
+                    ApplyFilter();
+                    QuickCache.SaveAsync(_cfg, _iconSizePx, _all);
+                    if (!string.IsNullOrEmpty(toastAfter)) Toast(toastAfter);
+                });
+            }
+            catch { }
+        }
+
         private void LoadItems()
         {
-            _all = Scanner.Scan(_cfg);
-            LoadIconsChunked();
-            ApplyFilter();
+            Icons.ClearCache();
+            int size = _iconSizePx;
+            Thread bg = new Thread(delegate()
+            {
+                try { ScanAndApplyOnBackgroundSta(null, size, null); }
+                catch { }
+            });
+            bg.SetApartmentState(ApartmentState.STA);
+            bg.IsBackground = true;
+            bg.Start();
         }
 
         private void ApplyFilter()
@@ -465,6 +581,7 @@ namespace QuickLaunch
                 while (index < list.Count && budget-- > 0)
                 {
                     AppItem it = list[index++];
+                    if (it.Icon != null) continue;
                     try
                     {
                         it.Icon = Icons.For(it, size);
@@ -476,6 +593,8 @@ namespace QuickLaunch
                 if (_grid != null && !_grid.IsDisposed) _grid.Invalidate();
                 if (index < list.Count && gen == _iconGen && !IsDisposed && IsHandleCreated)
                     BeginInvoke(step);
+                else if (gen == _iconGen && !IsDisposed)
+                    QuickCache.SaveAsync(_cfg, size, list);
             };
             BeginInvoke(step);
         }
@@ -635,7 +754,8 @@ namespace QuickLaunch
 
         public void SaveNow() { SaveConfig(); }
         public void ReloadItems() { LoadItems(); }
-        public void ApplyThemeFromConfig() { ApplyTheme(); }
+        public void ApplyThemeFromConfig() { ApplyTheme(false); }
+        public void ApplyThemeFromConfigSmooth() { ApplyTheme(true); }
         public void ApplyBackdropFromConfig()
         {
             Tok.SetBackdrop(_cfg.BgMode, _cfg.BgColor, _cfg.BgImagePath, _cfg.BgBlur, _cfg.BgBlurLevel);
@@ -904,7 +1024,9 @@ namespace QuickLaunch
         }
 
         // -------------------------------------------------------- 主题 ---
-        private void ApplyTheme()
+        private void ApplyTheme() { ApplyTheme(false); }
+
+        private void ApplyTheme(bool deferDwm)
         {
             Tok.Use(_cfg.Appearance);
             Tok.SetBackdrop(_cfg.BgMode, _cfg.BgColor, _cfg.BgImagePath, _cfg.BgBlur, _cfg.BgBlurLevel);
@@ -932,8 +1054,26 @@ namespace QuickLaunch
             Invalidate(true);
             _grid.Invalidate();
 
-            // 重新应用系统材质（主题/深浅色变化时只需一次，不做逐帧处理）
-            Glass.Apply(Handle, Tok.P.IsDark);
+            // 切外观时把较重的 DWM 标题栏材质重设延后 180ms，确保设置面板的弹簧滑块 60fps 丝滑无卡顿
+            if (deferDwm)
+            {
+                if (_dwmTimer == null)
+                {
+                    _dwmTimer = new System.Windows.Forms.Timer();
+                    _dwmTimer.Interval = 180;
+                    _dwmTimer.Tick += delegate
+                    {
+                        _dwmTimer.Stop();
+                        if (!IsDisposed && IsHandleCreated) Glass.Apply(Handle, Tok.P.IsDark);
+                    };
+                }
+                _dwmTimer.Stop();
+                _dwmTimer.Start();
+            }
+            else
+            {
+                Glass.Apply(Handle, Tok.P.IsDark);
+            }
         }
 
         // -------------------------------------------------------- 保存 ---
@@ -1263,6 +1403,7 @@ namespace QuickLaunch
                 if (_watcher != null) { _watcher.Dispose(); _watcher = null; }
                 if (_fxRegistered) { Fx.Unregister(this); _fxRegistered = false; }
                 if (_saveTimer != null) { _saveTimer.Stop(); _saveTimer.Dispose(); _saveTimer = null; }
+                if (_dwmTimer != null) { _dwmTimer.Stop(); _dwmTimer.Dispose(); _dwmTimer = null; }
                 if (_toastTimer != null) { _toastTimer.Stop(); _toastTimer.Dispose(); _toastTimer = null; }
                 SaveConfig();
                 if (_hotkeyOk && IsHandleCreated) { Native.UnregisterHotKey(Handle, HotkeyId); _hotkeyOk = false; }

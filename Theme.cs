@@ -308,22 +308,18 @@ namespace QuickLaunch
         private static Font IconFont(float px)
         {
             string[] prefer = { "Segoe Fluent Icons", "Segoe MDL2 Assets" };
-            try
+            foreach (string want in prefer)
             {
-                FontFamily[] fams = FontFamily.Families;
-                foreach (string want in prefer)
+                try
                 {
-                    foreach (FontFamily f in fams)
+                    using (FontFamily ff = new FontFamily(want))
                     {
-                        if (string.Equals(f.Name, want, StringComparison.OrdinalIgnoreCase))
-                        {
-                            IconFamilyName = want;
-                            return new Font(want, px * 72F / 96F, FontStyle.Regular, GraphicsUnit.Point);
-                        }
+                        IconFamilyName = ff.Name;
+                        return new Font(ff.Name, px * 72F / 96F, FontStyle.Regular, GraphicsUnit.Point);
                     }
                 }
+                catch { }
             }
-            catch { }
             return F(px, FontStyle.Regular);
         }
 
@@ -336,14 +332,15 @@ namespace QuickLaunch
         private static string PickFamily()
         {
             string[] prefer = { "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI" };
-            try
+            foreach (string want in prefer)
             {
-                FontFamily[] fams = FontFamily.Families;
-                foreach (string want in prefer)
-                    foreach (FontFamily f in fams)
-                        if (string.Equals(f.Name, want, StringComparison.OrdinalIgnoreCase)) return want;
+                try
+                {
+                    using (FontFamily ff = new FontFamily(want))
+                        return ff.Name;
+                }
+                catch { }
             }
-            catch { }
             try { return SystemFonts.MessageBoxFont.FontFamily.Name; } catch { }
             return "Segoe UI";
         }
@@ -869,10 +866,15 @@ namespace QuickLaunch
             if (bmp == null) return false;
             try
             {
-                Point cScr = ctrl.PointToScreen(Point.Empty);
-                Point fScr = f.PointToScreen(Point.Empty);
-                int ox = cScr.X - fScr.X;
-                int oy = cScr.Y - fScr.Y;
+                // 直接沿控件父链累加客户区偏移，100% 像素对齐，彻底消除跨控件 1px 接缝线
+                int ox = 0, oy = 0;
+                Control cur = ctrl;
+                while (cur != null && cur != f)
+                {
+                    ox += cur.Left;
+                    oy += cur.Top;
+                    cur = cur.Parent;
+                }
                 g.DrawImageUnscaled(bmp, -ox, -oy);
                 return true;
             }
@@ -1106,6 +1108,32 @@ namespace QuickLaunch
                 Color borderBase = P.IsDark ? Alpha(Color.White, G.BorderAlpha) : Alpha(Color.White, G.BorderAlpha);
                 using (Pen bPen = new Pen(borderBase, Math.Max(1f, Pf(1f))))
                     g.DrawPath(bPen, path);
+            }
+        }
+
+        // 光标跟随液态玻璃结晶高光边（靠近光标处晶亮折射，远端自然渐隐，替代生硬蓝框）
+        public static void DrawDirectionalRim(Graphics g, Rectangle r, int radius, bool squircle, PointF pt, float strength, Color accentTint)
+        {
+            if (strength <= 0.01f || r.Width <= 4 || r.Height <= 4 || G.Opaque) return;
+            float rad = Math.Max(r.Width, r.Height) * 0.92f;
+            if (rad < 24f) rad = 24f;
+            using (GraphicsPath rimPath = squircle ? Squircle(r, radius) : Round(r, radius))
+            using (GraphicsPath orb = new GraphicsPath())
+            {
+                orb.AddEllipse(pt.X - rad, pt.Y - rad, rad * 2f, rad * 2f);
+                using (PathGradientBrush pgb = new PathGradientBrush(orb))
+                {
+                    Color peak = accentTint.IsEmpty
+                        ? Color.White
+                        : Mix(Color.White, accentTint, P.IsDark ? 0.22f : 0.14f);
+                    float maxA = P.IsDark ? 0.88f : 0.96f;
+                    float edgeA = P.IsDark ? 0.22f : 0.42f;
+                    pgb.CenterPoint = pt;
+                    pgb.CenterColor = Alpha(peak, maxA * strength);
+                    pgb.SurroundColors = new Color[] { Alpha(Color.White, edgeA * strength) };
+                    using (Pen pen = new Pen(pgb, Math.Max(1.25f, Pf(1.45f))))
+                        g.DrawPath(pen, rimPath);
+                }
             }
         }
 
