@@ -486,6 +486,7 @@ namespace QuickLaunch
         public string BgImagePath = "";       // 自定义背景图片路径
         public bool BgBlur = false;           // 一键高斯模糊开关
         public int BgBlurLevel = 1;           // 模糊强度：0=柔和 1=标准 2=浓雾
+        public bool HideBackground = false;   // 一键隐藏背景（图标悬浮桌面，聚焦按空格显隐搜索与导航栏）
 
         // ---- 设置项 3：图标大小 ----
         public int IconSize = 56;             // 24 - 128（默认放大图标减少留白）
@@ -541,6 +542,7 @@ namespace QuickLaunch
                             case "bgimagepath": c.BgImagePath = v; break;
                             case "bgblur": c.BgBlur = Bool(v); break;
                             case "bgblurlevel": c.BgBlurLevel = Clamp(Int(v, c.BgBlurLevel), 0, 2); break;
+                            case "hidebackground": c.HideBackground = Bool(v); break;
                             case "winx": c.WinX = Int(v, c.WinX); break;
                             case "winy": c.WinY = Int(v, c.WinY); break;
                             case "winw": c.WinW = Int(v, c.WinW); break;
@@ -598,6 +600,7 @@ namespace QuickLaunch
                 sb.AppendLine("BgImagePath=" + (BgImagePath ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim());
                 sb.AppendLine("BgBlur=" + (BgBlur ? "1" : "0"));
                 sb.AppendLine("BgBlurLevel=" + BgBlurLevel);
+                sb.AppendLine("HideBackground=" + (HideBackground ? "1" : "0"));
                 sb.AppendLine("TileWidth=" + TileWidth);
                 sb.AppendLine("TileHeight=" + TileHeight);
                 sb.AppendLine("StartHidden=" + (StartHidden ? "1" : "0"));

@@ -82,7 +82,7 @@ namespace QuickLaunch
         private readonly List<Control> _pageControls = new List<Control>();
 
         // 控件引用（按当前页创建，切页时干净释放）
-        private PCheck _ckExit, _ckExitAfterLaunch, _ckAutoStart, _ckWinLock, _ckLabels, _ckHistory, _ckAutoImport, _ckBgBlur;
+        private PCheck _ckExit, _ckExitAfterLaunch, _ckAutoStart, _ckWinLock, _ckLabels, _ckHistory, _ckAutoImport, _ckBgBlur, _ckHideBg;
         private PSegmented _segApp, _segBgMode, _segBlurLevel, _segLayout, _segGap, _segPreset, _segImportMode;
         private PSlider _sliderOpacity, _sliderIcon;
         private PStepper _stepW, _stepH, _stepCols;
@@ -117,7 +117,7 @@ namespace QuickLaunch
             SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
                      ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
 
-            ClientSize = new Size(Tok.Px(650), Tok.Px(476));
+            ClientSize = new Size(Tok.Px(650), Tok.Px(520));
             _closeRect = new Rectangle(ClientSize.Width - Tok.Px(42), Tok.Px(11), Tok.Px(28), Tok.Px(28));
             _navPillY.Jump(NavItemRect(0).Y);
 
@@ -254,7 +254,7 @@ namespace QuickLaunch
             _pageControls.Clear();
             _cards.Clear();
             _texts.Clear();
-            _ckExit = _ckExitAfterLaunch = _ckAutoStart = _ckWinLock = _ckLabels = _ckHistory = _ckAutoImport = _ckBgBlur = null;
+            _ckExit = _ckExitAfterLaunch = _ckAutoStart = _ckWinLock = _ckLabels = _ckHistory = _ckAutoImport = _ckBgBlur = _ckHideBg = null;
             _segApp = _segBgMode = _segBlurLevel = _segLayout = _segGap = _segPreset = _segImportMode = null;
             _sliderOpacity = _sliderIcon = null;
             _stepW = _stepH = _stepCols = null;
@@ -408,17 +408,17 @@ namespace QuickLaunch
         // ---- Tab 1：外观与背景 ----
         private void BuildTabAppearance(int x, int w, int inPad, int iw)
         {
-            int c1Y = HeaderH + Tok.Px(28);
-            Rectangle c1 = new Rectangle(x, c1Y, w, Tok.Px(116));
-            _cards.Add(new CardSpec(c1, "主题与通透度", c1Y + Tok.Px(48)));
+            int c1Y = HeaderH + Tok.Px(26);
+            Rectangle c1 = new Rectangle(x, c1Y, w, Tok.Px(158));
+            _cards.Add(new CardSpec(c1, "主题与通透度", c1Y + Tok.Px(46), c1Y + Tok.Px(112)));
 
             AddLabel("主题外观", Tok.FBody, Tok.P.TextPrimary,
-                new Rectangle(x + inPad, c1Y + Tok.Px(9), Tok.Px(120), Tok.Px(30)),
+                new Rectangle(x + inPad, c1Y + Tok.Px(8), Tok.Px(120), Tok.Px(30)),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
             int segW = Tok.Px(240);
             _segApp = new PSegmented("跟随系统", "浅色", "深色");
-            _segApp.SetBounds(x + w - inPad - segW, c1Y + Tok.Px(9), segW, Tok.Px(30));
+            _segApp.SetBounds(x + w - inPad - segW, c1Y + Tok.Px(8), segW, Tok.Px(30));
             _segApp.SetIndexSilent((int)_cfg.Appearance);
             _segApp.SelectedIndexChanged += delegate
             {
@@ -432,14 +432,14 @@ namespace QuickLaunch
             AddCtrl(_segApp);
 
             AddLabel("窗口不透明度", Tok.FBody, Tok.P.TextPrimary,
-                new Rectangle(x + inPad, c1Y + Tok.Px(56), Tok.Px(140), Tok.Px(22)),
+                new Rectangle(x + inPad, c1Y + Tok.Px(54), Tok.Px(140), Tok.Px(22)),
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
             _sliderOpacity = new PSlider();
             _sliderOpacity.Minimum = 75;
             _sliderOpacity.Maximum = 100;
             _sliderOpacity.Value = Math.Max(75, Math.Min(100, _cfg.WindowOpacity));
-            _sliderOpacity.SetBounds(x + inPad, c1Y + Tok.Px(80), iw, Tok.Px(28));
+            _sliderOpacity.SetBounds(x + inPad, c1Y + Tok.Px(78), iw, Tok.Px(28));
             _sliderOpacity.ValueChanged += delegate
             {
                 if (_syncing) return;
@@ -447,11 +447,18 @@ namespace QuickLaunch
                 _main.ApplyWindowOpacity();
                 if (!_closing && Visible) Opacity = TargetPopupOpacity();
                 _main.ScheduleSave();
-                Invalidate(new Rectangle(x + w - inPad - Tok.Px(80), c1Y + Tok.Px(54), Tok.Px(80), Tok.Px(24)));
+                Invalidate(new Rectangle(x + w - inPad - Tok.Px(80), c1Y + Tok.Px(52), Tok.Px(80), Tok.Px(24)));
             };
             AddCtrl(_sliderOpacity);
 
-            int c2Y = c1.Bottom + Tok.Px(30);
+            _ckHideBg = MakeToggle("隐藏背景（图标悬浮桌面 · 聚焦按空格呼出顶栏）", _cfg.HideBackground, x + inPad, c1Y + Tok.Px(118), iw);
+            _ckHideBg.CheckedChanged += delegate
+            {
+                if (_syncing) return;
+                _main.SetHideBackground(_ckHideBg.Checked, true);
+            };
+
+            int c2Y = c1.Bottom + Tok.Px(28);
             Rectangle c2 = new Rectangle(x, c2Y, w, Tok.Px(232));
             _cards.Add(new CardSpec(c2, "自定义背景与高斯模糊",
                 c2Y + Tok.Px(50), c2Y + Tok.Px(132), c2Y + Tok.Px(180)));
@@ -977,7 +984,7 @@ namespace QuickLaunch
                 Rectangle c1 = _cards[0].Rect;
                 Rectangle c2 = _cards[1].Rect;
                 TextRenderer.DrawText(g, _cfg.WindowOpacity + "%", Tok.FBodyStrong,
-                    new Rectangle(x + w - inPad - Tok.Px(76), c1.Y + Tok.Px(56), Tok.Px(76), Tok.Px(22)),
+                    new Rectangle(x + w - inPad - Tok.Px(76), c1.Y + Tok.Px(54), Tok.Px(76), Tok.Px(22)),
                     Tok.P.AccentText, TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
 
                 if (_cfg.BgMode == 1)
@@ -1225,6 +1232,12 @@ namespace QuickLaunch
         }
 
         // ------------------------------------------------------------ 同步与动作 ---
+        public void SyncHideBackground()
+        {
+            if (_ckHideBg == null || _ckHideBg.IsDisposed) return;
+            _ckHideBg.SetCheckedSilent(_cfg.HideBackground);
+        }
+
         // 原地无损切换浅色/深色：保留所有活动控件与其正在运行的弹簧动画，彻底消除切换外观时的卡顿断层
         public void RebuildAfterTheme()
         {
@@ -1333,8 +1346,8 @@ namespace QuickLaunch
             _dataMsg = "";
             BuildActivePage();
 
-            // 居中浮于主窗体上方（若主窗体靠边则自动钳制在当前屏幕工作区内）
-            Rectangle mainR = _main.Bounds;
+            // 居中浮于当前激活主窗体上方（若窗体靠边则自动钳制在当前屏幕工作区内）
+            Rectangle mainR = _main.ActiveHostForm.Bounds;
             Rectangle wa = Screen.FromRectangle(mainR.Width > 0 ? mainR : screenAnchor).WorkingArea;
             int x = mainR.Left + (mainR.Width - Width) / 2;
             int y = mainR.Top + (mainR.Height - Height) / 2;

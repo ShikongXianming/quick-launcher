@@ -15,7 +15,7 @@ echo [1/3] 正在编译主程序 快捷启动器.exe ...
 "%CSC%" /nologo /utf8output /warn:4 /target:winexe /codepage:65001 /optimize+ /platform:anycpu ^
  /win32icon:app.ico /out:快捷启动器.exe ^
  /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:Microsoft.CSharp.dll ^
- Core.cs Theme.cs Anim.cs Controls.cs GridView.cs MainForm.cs Library.cs EditDialog.cs SettingsPopup.cs Glass.cs AutoWatch.cs
+ Core.cs Theme.cs Anim.cs Controls.cs GridView.cs FloatingWindow.cs MainForm.cs Library.cs EditDialog.cs SettingsPopup.cs Glass.cs AutoWatch.cs
 if errorlevel 1 (
   echo [FAILED] 主程序编译失败。
   pause
