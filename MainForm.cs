@@ -34,22 +34,27 @@ namespace QuickLaunch
 
         private GlassBar _topBar, _statusBar;
         private GridView _grid;
+        private PLivePill _livePill;
         private PInput _search;
         private PDock _dock;
         private int _idxFav, _idxGroup, _idxRefresh, _idxFolder, _idxAdd, _idxAutoExit, _idxHideBg, _idxSettings;
         private ToolTip _tips;
         private SettingsPopup _popup;
+        private GlassSettingsMenu _settingsMenu;
         private FloatingWindow _floating;
         private bool _favOnly;
+        private bool _recentFirst;
         private string _groupFilter = "";
         private bool _syncingSearch;
 
         private NotifyIcon _tray;
         private PContextMenu _glassMenu;
+        private string _lastGlassMenuTag = "";
+        private int _lastGlassMenuClosedTick;
         private System.Windows.Forms.Timer _saveTimer;
         private System.Windows.Forms.Timer _dwmTimer;
+        private System.Windows.Forms.Timer _iconSettleTimer;
         private AutoWatch _watcher;
-        private Image _appIcon;
         private Dictionary<string, CachedFileStamp> _cachedStamps;
         private bool _cacheHitOnStart;
         private int _scanGen;
@@ -61,7 +66,7 @@ namespace QuickLaunch
         private int _iconSizePx;
         private int _iconGen;
         private const int HotkeyId = 0x51A7;
-        private const string CueText = "搜索：中文 / 拼音首字母";
+        private const string CueText = "";
 
         public bool ShowSettingsOnStart = false;
         public string FpsProbePath = null;
@@ -82,7 +87,6 @@ namespace QuickLaunch
             try
             {
                 Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-                if (Icon != null) _appIcon = Icon.ToBitmap();
             }
             catch { }
             FormBorderStyle = FormBorderStyle.Sizable;
@@ -120,6 +124,7 @@ namespace QuickLaunch
             LoadItemsFast();
 
             KeyDown += OnFormKeyDown;
+            KeyPress += OnFormKeyPress;
             FormClosing += OnClosing;
             Resize += delegate { LayoutShell(); };
             Shown += delegate
@@ -148,7 +153,7 @@ namespace QuickLaunch
                 }
                 else
                 {
-                    if (!ShowSettingsOnStart) _search.Focus();
+                    if (!ShowSettingsOnStart) _grid.Focus();
                     if (ShowSettingsOnStart) ToggleSettings();
                 }
                 if (FpsProbePath != null) StartFpsProbe();
@@ -242,10 +247,19 @@ namespace QuickLaunch
         {
             _topBar = new GlassBar();
             _topBar.EdgeAtBottom = true;
-            _topBar.IconImage = _appIcon;
-            _topBar.TitleText = "快捷启动器";
+            _topBar.IconImage = null;
+            _topBar.TitleText = "";
             _topBar.Backdrop = Tok.P.CanvasBg;
             Controls.Add(_topBar);
+
+            _tips = new ToolTip();
+            _tips.AutoPopDelay = 8000;
+            _tips.InitialDelay = 450;
+
+            _livePill = new PLivePill(_tips);
+            _livePill.ThemeToggleRequested += delegate { ToggleDayNightTheme(); };
+            _livePill.RecentSortToggled += delegate { ToggleRecentSort(); };
+            _topBar.Controls.Add(_livePill);
 
             _search = new PInput();
             _search.IsSearch = true;
@@ -261,10 +275,6 @@ namespace QuickLaunch
             _search.SetCue(CueText);
             _topBar.Controls.Add(_search);
 
-            _tips = new ToolTip();
-            _tips.AutoPopDelay = 8000;
-            _tips.InitialDelay = 450;
-
             _dock = new PDock(_tips);
             _idxFav = _dock.AddItem("\uE734", "只看收藏（Ctrl+D 收藏选中项）", delegate { ToggleFavFilter(); });
             _idxGroup = _dock.AddItem("\uE71C", "按分组筛选", delegate { ShowGroupMenu(); });
@@ -279,11 +289,37 @@ namespace QuickLaunch
             _topBar.Controls.Add(_dock);
         }
 
+        private void ToggleDayNightTheme()
+        {
+            _cfg.Appearance = Tok.P.IsDark ? Appearance.Light : Appearance.Dark;
+            ApplyThemeFromConfigSmooth();
+            ScheduleSave();
+            Toast(_cfg.Appearance == Appearance.Dark ? "已切换深色液态玻璃外观" : "已切换浅色液态玻璃外观");
+        }
+
+        private void ToggleRecentSort()
+        {
+            _recentFirst = !_recentFirst;
+            if (_livePill != null) _livePill.RecentActive = _recentFirst;
+            ApplyFilter(true);
+            Toast(_recentFirst ? "已切换：最近常用优先排序" : "已恢复默认排序");
+        }
+
+        public void NudgeIconSizeByWheel(int delta)
+        {
+            int next = Math.Max(40, Math.Min(128, _cfg.IconSize + delta));
+            if (next == _cfg.IconSize) return;
+            _cfg.IconSize = next;
+            ApplyIconSizeFromConfigFast();
+            ScheduleSave();
+            Toast("图标大小 · " + next + " px");
+        }
+
         private void ToggleFavFilter()
         {
             _favOnly = !_favOnly;
             UpdateFavButton();
-            ApplyFilter();
+            ApplyFilter(true);
         }
 
         private void UpdateFavButton()
@@ -336,7 +372,7 @@ namespace QuickLaunch
                     }
                     Hide();
                 }
-                EnterFloatingVisual(false);
+                EnterFloatingVisual(false, true);
                 if (showToast) Toast("已开启隐藏背景 · 聚焦后按空格呼出搜索与导航栏");
             }
             else
@@ -363,7 +399,7 @@ namespace QuickLaunch
                 LayoutShell();
                 Native.SetForegroundWindow(Handle);
                 Activate();
-                if (_search != null) _search.Focus();
+                if (_grid != null) { _grid.TriggerCascade(); _grid.Focus(); }
                 if (showToast) Toast("已关闭隐藏背景，恢复完整液态玻璃窗口");
             }
 
@@ -424,7 +460,9 @@ namespace QuickLaunch
             ApplyFilter();
         }
 
-        private void EnterFloatingVisual(bool fadeIn)
+        private void EnterFloatingVisual(bool fadeIn) { EnterFloatingVisual(fadeIn, false); }
+
+        private void EnterFloatingVisual(bool fadeIn, bool waitDwmForDesktopCapture)
         {
             EnsureFloating();
             Size sz = ClampToWork(new Size(
@@ -451,6 +489,7 @@ namespace QuickLaunch
                 loc = new Point(wa.Left + (wa.Width - sz.Width) / 2, wa.Top + (wa.Height - sz.Height) / 2);
             }
             _floating.Location = loc;
+            if (waitDwmForDesktopCapture) _floating.CaptureDesktopBackdrop(true);
             _floating.ShowFloating(fadeIn);
         }
 
@@ -471,8 +510,10 @@ namespace QuickLaunch
             if (Form.ActiveForm != null) return true;
             if (ContainsFocus) return true;
             if (_floating != null && !_floating.IsDisposed && (_floating.ContainsFocus || _floating.IsSearchInputFocused)) return true;
+            if (_settingsMenu != null && _settingsMenu.IsOpen && _settingsMenu.ContainsWindowFocus()) return true;
             if (_popup != null && !_popup.IsDisposed && _popup.Visible && _popup.ContainsFocus) return true;
             if (_glassMenu != null && !_glassMenu.IsDisposed && _glassMenu.Visible && _glassMenu.ContainsFocus) return true;
+            if (unchecked(Environment.TickCount - _lastGlassMenuClosedTick) < 280) return true;
             return false;
         }
 
@@ -520,6 +561,7 @@ namespace QuickLaunch
             m.Add(_floating.IsHudOpen ? "\uE70E" : "\uE70D",
                 _floating.IsHudOpen ? "收起搜索与导航栏" : "展开搜索与导航栏", "Space",
                 delegate { _floating.SetHudOpen(!_floating.IsHudOpen, true); });
+            m.Add("\uE72C", "刷新桌面折射背景", "", delegate { _floating.RefreshDesktopBackdropLive(); Toast("已刷新桌面光学折射背景"); });
             m.Add("\uE81E", "关闭隐藏背景（恢复完整窗口）", "", delegate { SetHideBackground(false, true); });
             m.AddSeparator();
             m.Add("\uE710", "添加文件…", "", delegate { AddFiles(); });
@@ -539,6 +581,7 @@ namespace QuickLaunch
             _grid.SelectionChanged += delegate { UpdateHint(); };
             _grid.ActivateItem += delegate { Launch(false); };
             _grid.ContextMenuRequested += delegate(object s, EventArgs e) { ShowItemMenu(); };
+            _grid.CtrlWheelDelta += delegate(object s, int d) { NudgeIconSizeByWheel(d); };
             _grid.AllowDrop = true;
             _grid.DragEnter += delegate(object s, DragEventArgs e)
             {
@@ -605,26 +648,34 @@ namespace QuickLaunch
         private void LayoutShell()
         {
             if (_topBar == null || _grid == null || _statusBar == null) return;
-            int topH = Tok.Px(54), statusH = Tok.Px(28);
+            int topH = Tok.Px(64), statusH = Tok.Px(34);
 
             _topBar.SetBounds(0, 0, ClientSize.Width, topH);
             _statusBar.SetBounds(0, ClientSize.Height - statusH, ClientSize.Width, statusH);
             _grid.SetBounds(0, topH, Math.Max(1, ClientSize.Width), ClientSize.Height - topH - statusH);
 
-            // 顶栏内部：图标+标题 / Spotlight 胶囊搜索 / 悬浮玻璃 Dock
-            int pad = Tok.Px(16);
-            int iconSize = Tok.Px(24);
-            int titleW = TextRenderer.MeasureText(_topBar.TitleText, Tok.FHeadingM).Width + Tok.Px(8);
-            int x = pad + iconSize + Tok.Px(10) + titleW + Tok.Px(16);
+            // 顶栏三联等高 Liquid Glass 胶囊布局：左·灵动时钟/日夜胶囊 / 中·无字晶透搜索胶囊 / 右·功能 Dock 胶囊
+            int pad = Tok.Px(18);
+            int pillH = Tok.Px(42);
+            int gap = Tok.Px(14);
 
-            int dockH = Tok.Px(40);
+            int liveW = _livePill != null ? _livePill.PreferredWidth() : 0;
+            if (_livePill != null) _livePill.SetBounds(pad, (topH - pillH) / 2, liveW, pillH);
+
             int dockW = _dock.PreferredWidth();
             int dockX = ClientSize.Width - pad - dockW;
-            _dock.SetBounds(dockX, (topH - dockH) / 2, dockW, dockH);
+            _dock.SetBounds(dockX, (topH - pillH) / 2, dockW, pillH);
 
-            int searchH = Tok.Px(42);
-            int searchW = Math.Max(Tok.Px(160), dockX - Tok.Px(14) - x);
-            _search.SetBounds(x, (topH - searchH) / 2, searchW, searchH);
+            int searchH = Tok.Px(44);
+            int minLeft = pad + (liveW > 0 ? liveW + gap : 0);
+            int maxRight = dockX - gap;
+            int avail = Math.Max(Tok.Px(140), maxRight - minLeft);
+            int idealW = Math.Min(Tok.Px(460), avail);
+            // 优先全窗体水平居中（极致对称一体感），窄屏自动避让左右胶囊
+            int searchX = (ClientSize.Width - idealW) / 2;
+            if (searchX + idealW > maxRight) searchX = maxRight - idealW;
+            if (searchX < minLeft) searchX = minLeft;
+            _search.SetBounds(searchX, (topH - searchH) / 2, Math.Max(Tok.Px(140), Math.Min(idealW, maxRight - searchX)), searchH);
 
             _topBar.Invalidate();
             _statusBar.Invalidate();
@@ -757,7 +808,9 @@ namespace QuickLaunch
             bg.Start();
         }
 
-        private void ApplyFilter()
+        private void ApplyFilter() { ApplyFilter(false); }
+
+        private void ApplyFilter(bool animateCascade)
         {
             string q = _search == null ? "" : _search.Value;
 
@@ -770,8 +823,21 @@ namespace QuickLaunch
                 pool.Add(it);
             }
             List<AppItem> shown = Scanner.Filter(pool, q);
+            if (_recentFirst && q.Trim().Length == 0 && shown.Count > 1)
+            {
+                shown.Sort(delegate(AppItem a, AppItem b)
+                {
+                    int c = b.LastUsed.CompareTo(a.LastUsed);
+                    if (c != 0) return c;
+                    c = b.UseCount.CompareTo(a.UseCount);
+                    if (c != 0) return c;
+                    if (a.Fav != b.Fav) return a.Fav ? -1 : 1;
+                    return string.Compare(a.Name, b.Name, StringComparison.CurrentCultureIgnoreCase);
+                });
+            }
 
             _grid.SetItems(shown, _iconSizePx, _cfg.ShowLabels, _cfg.Gap, _cfg.LayoutAuto, _cfg.Columns);
+            if (animateCascade) _grid.TriggerCascade();
             _grid.SelectFirst();
 
             // 空状态：分"完全没有项目"和"筛选/搜索没有结果"两种
@@ -827,13 +893,100 @@ namespace QuickLaunch
             if (_floating != null && !_floating.IsDisposed) _floating.SelectFirst();
         }
 
+        // 实时拖动「图标大小」滑块：60fps+ 零 IO 即时缩放预览（不清空图标、不重抽 Shell 图标）
+        public void ApplyIconSizeFromConfigFast()
+        {
+            int nextPx = Tok.Px(_cfg.IconSize);
+            if (_iconSizePx == nextPx) return;
+            _iconSizePx = nextPx;
+            LiquidLens.FastResizeMode = true;
+
+            if (_grid != null && !_grid.IsDisposed) _grid.SetIconSizeFast(_iconSizePx);
+            if (_floating != null && !_floating.IsDisposed) _floating.SetIconSizeFast(_iconSizePx);
+
+            if (_iconSettleTimer == null)
+            {
+                _iconSettleTimer = new System.Windows.Forms.Timer();
+                _iconSettleTimer.Interval = 220;
+                _iconSettleTimer.Tick += delegate
+                {
+                    _iconSettleTimer.Stop();
+                    OnIconSizeSettled();
+                };
+            }
+            _iconSettleTimer.Stop();
+            _iconSettleTimer.Start();
+        }
+
+        private void OnIconSizeSettled()
+        {
+            LiquidLens.FastResizeMode = false;
+            LiquidLens.ClearIconCache();
+
+            // 仅当目标尺寸超出已有位图分辨率时，才在后台静默补采高清源图（期间保持旧图可见，绝不闪白！）
+            bool needUpgrade = false;
+            for (int i = 0; i < _all.Count; i++)
+            {
+                Bitmap b = _all[i].Icon;
+                if (b == null || b.Width < _iconSizePx) { needUpgrade = true; break; }
+            }
+
+            if (_grid != null && !_grid.IsDisposed) _grid.Invalidate();
+            if (_floating != null && !_floating.IsDisposed) _floating.RefreshView();
+
+            if (needUpgrade) UpgradeIconsInBackground(_iconSizePx);
+            else QuickCache.SaveAsync(_cfg, _iconSizePx, _all);
+        }
+
+        private void UpgradeIconsInBackground(int targetSize)
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            int gen = ++_iconGen;
+            List<AppItem> list = new List<AppItem>(_all);
+            Thread bg = new Thread(delegate()
+            {
+                try
+                {
+                    Icons.ClearCache();
+                    List<KeyValuePair<AppItem, Bitmap>> upgraded = new List<KeyValuePair<AppItem, Bitmap>>();
+                    for (int i = 0; i < list.Count; i++)
+                    {
+                        if (gen != _iconGen || IsDisposed) return;
+                        AppItem it = list[i];
+                        if (it.Icon != null && it.Icon.Width >= targetSize) continue;
+                        try
+                        {
+                            Bitmap fresh = Icons.For(it, targetSize);
+                            if (fresh != null) upgraded.Add(new KeyValuePair<AppItem, Bitmap>(it, fresh));
+                        }
+                        catch { }
+                    }
+                    if (gen != _iconGen || IsDisposed || !IsHandleCreated) return;
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (gen != _iconGen || IsDisposed) return;
+                        for (int i = 0; i < upgraded.Count; i++)
+                        {
+                            upgraded[i].Key.Icon = upgraded[i].Value;
+                            if (upgraded[i].Key.GlowColor.IsEmpty)
+                                upgraded[i].Key.GlowColor = Icons.DominantColor(upgraded[i].Value);
+                        }
+                        LiquidLens.ClearIconCache();
+                        if (_grid != null && !_grid.IsDisposed) _grid.Invalidate();
+                        if (_floating != null && !_floating.IsDisposed) _floating.RefreshView();
+                        QuickCache.SaveAsync(_cfg, targetSize, _all);
+                    });
+                }
+                catch { }
+            });
+            bg.SetApartmentState(ApartmentState.STA);
+            bg.IsBackground = true;
+            bg.Start();
+        }
+
         private void ApplyIconSize()
         {
-            _iconSizePx = Tok.Px(_cfg.IconSize);
-            foreach (AppItem it in _all) it.Icon = null;
-            Icons.ClearCache();
-            LoadIconsChunked();
-            ApplyFilter();
+            ApplyIconSizeFromConfigFast();
         }
 
         // 图标分批提取：不阻塞 UI，逐批刷新（带代际号防止并发刷新互相覆盖）
@@ -875,6 +1028,8 @@ namespace QuickLaunch
         private void UpdateHint() { }
 
         private System.Windows.Forms.Timer _toastTimer;
+
+        public void ShowToastMessage(string text) { Toast(text); }
 
         private void Toast(string text)
         {
@@ -925,14 +1080,33 @@ namespace QuickLaunch
             }
         }
 
-        private PContextMenu NewGlassMenu()
+        private PContextMenu NewGlassMenu() { return NewGlassMenu(""); }
+
+        private PContextMenu NewGlassMenu(string tag)
         {
             if (_glassMenu != null && !_glassMenu.IsDisposed)
+                _glassMenu.CloseSafe();
+            PContextMenu m = new PContextMenu();
+            m.MenuTag = tag ?? "";
+            m.MenuDismissed += delegate
             {
-                try { _glassMenu.Close(); _glassMenu.Dispose(); } catch { }
+                _lastGlassMenuTag = m.MenuTag;
+                _lastGlassMenuClosedTick = Environment.TickCount;
+            };
+            _glassMenu = m;
+            return m;
+        }
+
+        private bool TryToggleExistingGlassMenu(string tag)
+        {
+            if (_glassMenu != null && !_glassMenu.IsDisposed && _glassMenu.Visible && _glassMenu.MenuTag == tag)
+            {
+                _glassMenu.CloseSafe();
+                return true;
             }
-            _glassMenu = new PContextMenu();
-            return _glassMenu;
+            if (_lastGlassMenuTag == tag && unchecked(Environment.TickCount - _lastGlassMenuClosedTick) < 280)
+                return true;
+            return false;
         }
 
         private void ShowItemMenu()
@@ -980,7 +1154,7 @@ namespace QuickLaunch
             m.ShowAt(ActiveHostForm, Cursor.Position, _cfg.WindowOpacity);
         }
 
-        private void OpenFolder()
+        public void OpenFolder()
         {
             try
             {
@@ -1017,13 +1191,37 @@ namespace QuickLaunch
         }
 
         // -------------------------------------------------------- 设置浮层 ---
+        // 默认弹出仿 bilalgursen/liquid-glass 的向下倾泻二级液态玻璃设置菜单；
+        // 高级配置（热键 / 路径 / 导入导出）可通过菜单内入口打开完整设置窗。
         public void ToggleSettings()
         {
+            if (_settingsMenu != null && _settingsMenu.IsOpen)
+            {
+                _settingsMenu.CloseAnimated();
+                return;
+            }
+            if (_settingsMenu != null && _settingsMenu.WasJustClosed)
+                return;
             if (_popup != null && !_popup.IsDisposed && _popup.Visible)
             {
                 _popup.CloseAnimated();
                 return;
             }
+            bool anyVisible = _cfg.HideBackground
+                ? (_floating != null && !_floating.IsDisposed && _floating.Visible)
+                : Visible;
+            if (!anyVisible) ShowFromTray();
+            if (_cfg.HideBackground && _floating != null && !_floating.IsDisposed && !_floating.IsHudOpen)
+                _floating.SetHudOpen(true, false);
+
+            if (_settingsMenu == null) _settingsMenu = new GlassSettingsMenu(_cfg, this);
+            _settingsMenu.ShowUnder(ActiveDockItemScreenRect(_idxSettings));
+        }
+
+        public void ShowFullSettings()
+        {
+            if (_settingsMenu != null && _settingsMenu.IsOpen)
+                _settingsMenu.CloseImmediate();
             bool anyVisible = _cfg.HideBackground
                 ? (_floating != null && !_floating.IsDisposed && _floating.Visible)
                 : Visible;
@@ -1152,7 +1350,8 @@ namespace QuickLaunch
 
         private void ShowAddMenu()
         {
-            PContextMenu m = NewGlassMenu();
+            if (TryToggleExistingGlassMenu("add")) return;
+            PContextMenu m = NewGlassMenu("add");
             m.Add("\uE7C3", "添加文件…", "", delegate { AddFiles(); });
             m.Add("\uE838", "添加文件夹…", "", delegate { AddFolder(); });
             m.Add("\uE774", "添加网址…", "", delegate { AddUrlDialog(); });
@@ -1270,7 +1469,8 @@ namespace QuickLaunch
 
         private void ShowGroupMenu()
         {
-            PContextMenu m = NewGlassMenu();
+            if (TryToggleExistingGlassMenu("group")) return;
+            PContextMenu m = NewGlassMenu("group");
             m.AddCheck("全部项目", _groupFilter.Length == 0, delegate
             {
                 _groupFilter = "";
@@ -1318,6 +1518,7 @@ namespace QuickLaunch
             _statusBar.ApplyTheme();
             _grid.Backdrop = Tok.P.CanvasBg;
 
+            if (_livePill != null) _livePill.ApplyTheme();
             _search.Backdrop = Tok.BarSolid;
             _search.ApplyTheme();
             _search.SetCue(CueText);
@@ -1464,6 +1665,14 @@ namespace QuickLaunch
             ScheduleSave();
         }
 
+        private void OnFormKeyPress(object sender, KeyPressEventArgs e)
+        {
+            if (_search == null || _search.Focused2 || char.IsControl(e.KeyChar)) return;
+            if ((ModifierKeys & (Keys.Control | Keys.Alt)) != Keys.None) return;
+            _search.AppendChar(e.KeyChar);
+            e.Handled = true;
+        }
+
         // -------------------------------------------------------- 键盘 ---
         // 对标 macOS Spotlight：有搜索词时 ←/→ 正常编辑文本、Esc 先清空再收起；搜索为空时方向键直控网格
         private void OnFormKeyDown(object sender, KeyEventArgs e)
@@ -1482,7 +1691,15 @@ namespace QuickLaunch
                 case Keys.Down: _grid.MoveSelection(0, 1); e.Handled = true; break;
                 case Keys.Enter: Launch(false); e.Handled = true; e.SuppressKeyPress = true; break;
                 case Keys.Escape:
-                    if (_search != null && _search.TextLength > 0) _search.ClearText();
+                    if (_search != null && _search.TextLength > 0)
+                    {
+                        _search.ClearText();
+                        if (_grid != null) _grid.Focus();
+                    }
+                    else if (_search != null && _search.Focused2)
+                    {
+                        if (_grid != null) _grid.Focus();
+                    }
                     else HideToTray();
                     e.Handled = true;
                     break;
@@ -1608,6 +1825,8 @@ namespace QuickLaunch
                 if ((_cfg.Appearance == Appearance.Auto && nextDark != prevDark) || Tok.GlassOk != prevGlass)
                 {
                     ApplyTheme();
+                    if (_settingsMenu != null && _settingsMenu.IsOpen)
+                        _settingsMenu.OnThemeChanged();
                     if (_popup != null && !_popup.IsDisposed && _popup.Visible)
                         _popup.RebuildAfterTheme();
                 }
@@ -1673,12 +1892,17 @@ namespace QuickLaunch
             }
             Native.SetForegroundWindow(Handle);
             Activate();
-            if (_search != null) _search.Focus();
+            if (_grid != null)
+            {
+                _grid.TriggerCascade();
+                _grid.Focus();
+            }
         }
 
         public void HideToTray()
         {
-            if (_glassMenu != null && !_glassMenu.IsDisposed && _glassMenu.Visible) { try { _glassMenu.Close(); } catch { } }
+            if (_glassMenu != null && !_glassMenu.IsDisposed && _glassMenu.Visible) _glassMenu.CloseSafe();
+            if (_settingsMenu != null && _settingsMenu.IsOpen) _settingsMenu.CloseImmediate();
             if (_popup != null && !_popup.IsDisposed && _popup.Visible) _popup.Hide();
             if (_cfg.HideBackground)
             {
@@ -1699,7 +1923,8 @@ namespace QuickLaunch
 
         public void ToggleWindow()
         {
-            bool popupFocused = _popup != null && !_popup.IsDisposed && _popup.Visible && _popup.ContainsFocus;
+            bool popupFocused = (_popup != null && !_popup.IsDisposed && _popup.Visible && _popup.ContainsFocus)
+                || (_settingsMenu != null && _settingsMenu.IsOpen && _settingsMenu.ContainsWindowFocus());
             if (_cfg.HideBackground)
             {
                 bool floatFocused = _floating != null && !_floating.IsDisposed && _floating.Visible
@@ -1734,16 +1959,17 @@ namespace QuickLaunch
                 if (_fxRegistered) { Fx.Unregister(this); _fxRegistered = false; }
                 if (_saveTimer != null) { _saveTimer.Stop(); _saveTimer.Dispose(); _saveTimer = null; }
                 if (_dwmTimer != null) { _dwmTimer.Stop(); _dwmTimer.Dispose(); _dwmTimer = null; }
+                if (_iconSettleTimer != null) { _iconSettleTimer.Stop(); _iconSettleTimer.Dispose(); _iconSettleTimer = null; }
                 if (_toastTimer != null) { _toastTimer.Stop(); _toastTimer.Dispose(); _toastTimer = null; }
                 SaveConfig();
                 if (_hotkeyOk && IsHandleCreated) { Native.UnregisterHotKey(Handle, HotkeyId); _hotkeyOk = false; }
             }
             catch { }
+            if (_settingsMenu != null) { try { _settingsMenu.Dispose(); } catch { } _settingsMenu = null; }
             if (_popup != null && !_popup.IsDisposed) { try { _popup.Close(); _popup.Dispose(); } catch { } _popup = null; }
             if (_floating != null && !_floating.IsDisposed) { try { _floating.Close(); _floating.Dispose(); } catch { } _floating = null; }
             if (_glassMenu != null && !_glassMenu.IsDisposed) { try { _glassMenu.Close(); _glassMenu.Dispose(); } catch { } _glassMenu = null; }
             if (_tips != null) { try { _tips.Dispose(); } catch { } _tips = null; }
-            if (_appIcon != null) { try { _appIcon.Dispose(); } catch { } _appIcon = null; }
             if (_tray != null)
             {
                 try

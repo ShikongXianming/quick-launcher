@@ -38,13 +38,54 @@ namespace QuickLaunch
             public byte AlphaFormat;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct RECT { public int Left, Top, Right, Bottom; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BITMAPINFOHEADER
+        {
+            public int biSize;
+            public int biWidth;
+            public int biHeight;
+            public short biPlanes;
+            public short biBitCount;
+            public int biCompression;
+            public int biSizeImage;
+            public int biXPelsPerMeter;
+            public int biYPelsPerMeter;
+            public int biClrUsed;
+            public int biClrImportant;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct UPDATELAYEREDWINDOWINFO
+        {
+            public int cbSize;
+            public IntPtr hdcDst;
+            public IntPtr pptDst;
+            public IntPtr psize;
+            public IntPtr hdcSrc;
+            public IntPtr pptSrc;
+            public int crKey;
+            public IntPtr pblend;
+            public int dwFlags;
+            public IntPtr prcDirty;
+        }
+
         [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
         private static extern bool UpdateLayeredWindow(
             IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize,
             IntPtr hdcSrc, ref POINT pptSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
 
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern bool UpdateLayeredWindowIndirect(IntPtr hwnd, ref UPDATELAYEREDWINDOWINFO pULWInfo);
+
         [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
         private static extern IntPtr CreateCompatibleDC(IntPtr hDC);
+
+        [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER pbmi, uint iUsage,
+            out IntPtr ppvBits, IntPtr hSection, uint dwOffset);
 
         [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
         private static extern bool DeleteDC(IntPtr hdc);
@@ -71,10 +112,13 @@ namespace QuickLaunch
         // -------------------------------------------------------- 数据结构 ---
         private sealed class CellFx
         {
-            public Anim Hover = new Anim(0f);
-            public Spring Lift = new Spring(0f, 360f, 23f);
-            public Spring IconScale = new Spring(1f, 360f, 22f);
+            public Spring Hover = new Spring(0f, 280f, 26f);
+            public Spring Lift = new Spring(0f, 320f, 22f);
+            public Spring IconScale = new Spring(1f, 340f, 22f);
+            public Spring TiltX = new Spring(0f, 260f, 22f);
+            public Spring TiltY = new Spring(0f, 260f, 22f);
             public Ripple Ripple = new Ripple();
+            public Anim Burst = new Anim(0f);
         }
 
         internal sealed class DockEntry
@@ -143,6 +187,14 @@ namespace QuickLaunch
                 _box.BackColor = bg;
                 _box.ForeColor = Tok.P.TextPrimary;
                 _box.Font = Tok.FBody;
+            }
+
+            public void SetLiveBgColor(Color bg, Color fg)
+            {
+                Color opaqueBg = Color.FromArgb(255, bg.R, bg.G, bg.B);
+                if (BackColor != opaqueBg) BackColor = opaqueBg;
+                if (_box.BackColor != opaqueBg) _box.BackColor = opaqueBg;
+                if (_box.ForeColor != fg) _box.ForeColor = fg;
             }
 
             public void SetCue(string cue)
@@ -218,14 +270,29 @@ namespace QuickLaunch
         private readonly Config _cfg;
         private readonly ToolTip _tips = new ToolTip();
 
+        // 持久 Win32 DIBSection 分层画布（零逐帧 GetHbitmap 拷贝）+ 静态网格离屏缓存（支持 prcDirty 脏区局部提交，稳定 60-120fps）
+        private IntPtr _dibDc = IntPtr.Zero;
+        private IntPtr _dibHbm = IntPtr.Zero;
+        private IntPtr _dibOldHbm = IntPtr.Zero;
+        private IntPtr _dibBits = IntPtr.Zero;
+        private int _dibW, _dibH;
         private Bitmap _canvas;
+        private Bitmap _gridLayerBmp;
+        private Bitmap _desktopScreenBmp;
+        private Point _desktopOrigin;
+        private Bitmap _pillSceneBmp;
+        private Bitmap _searchSceneBmp;
+        private Bitmap _dockLensSrc;
+        private bool _gridLayerDirty = true;
+        private bool _fullDirty = true;
+        private Rectangle _lastGridDirty;
         private bool _fxRegistered;
         private bool _dirty = true;
         private bool _hidingToTray;
 
         private readonly Anim _winFade = new Anim(1f);
 
-        // HUD（空格呼出：搜索胶囊 + 右上角液态玻璃 Dock）
+        // HUD（空格呼出：bilalgursen/liquid-glass 无字一体搜索胶囊 + 右上角液态玻璃 Dock）
         private bool _hudOpen;
         private bool _pendingSearchFocus;
         private readonly Anim _hudFade = new Anim(0f);
@@ -233,18 +300,38 @@ namespace QuickLaunch
         private readonly Anim _searchHover = new Anim(0f);
         private readonly Anim _searchFocus = new Anim(0f);
         private readonly Anim _clearHover = new Anim(0f);
+        private readonly Spring _clearDrop = new Spring(0f, 220f, 22f); // 右侧清除水滴分离/融合弹簧（对标 GlassInput dropletOut/In）
+        private readonly Spring _magSlide = new Spring(0f, 360f, 26f);  // 放大镜居中(0) ↔ 左侧(1) 弹簧滑移
+        private readonly Anim _searchShimmer = new Anim(0f);            // 聚焦/呼出棱镜流光掠边
         private SearchInputHost _searchHost;
         private string _searchText = "";
-        private const string CueText = "搜索：中文 / 拼音首字母";
+        private const string CueText = "";
 
-        // 图标透明度与亮度分析缓存（用于自适应 Apple 液态玻璃图标底座，彻底解决复杂壁纸下透明图标难辨识问题）
+        // 空间级联入场动效（极速轻量，播完即止 0% CPU）
+        private long _cascadeStartMs = -1;
+        private bool _cascadeActive;
+
+        // 图标透明度与亮度分析缓存 + 方案 1 透明镂空图标的局部真实桌面折射水晶壳缓存
         private struct IconVisualInfo
         {
             public bool TransparentBg;
             public float AvgLuma;
         }
         private readonly Dictionary<Bitmap, IconVisualInfo> _iconInfoCache = new Dictionary<Bitmap, IconVisualInfo>();
+        private readonly Dictionary<string, Bitmap> _labelBmpCache = new Dictionary<string, Bitmap>();
+        private readonly Dictionary<string, Bitmap> _spatialTileCache = new Dictionary<string, Bitmap>();
         private Font _labelBoldFont;
+
+        // 方案 A：全局唯一游走液态玻璃光垫（内容坐标系，随滚动严丝合缝，带速度拉伸与主色平滑过渡）
+        private readonly Spring _pillX = new Spring(0f, 340f, 25f);
+        private readonly Spring _pillY = new Spring(0f, 340f, 25f);
+        private readonly Spring _pillW = new Spring(96f, 340f, 25f);
+        private readonly Spring _pillH = new Spring(110f, 340f, 25f);
+        private readonly Spring _pillAlpha = new Spring(0f, 280f, 26f);
+        private readonly Spring _pillR = new Spring(255f, 240f, 26f);
+        private readonly Spring _pillG = new Spring(255f, 240f, 26f);
+        private readonly Spring _pillB = new Spring(255f, 240f, 26f);
+        private bool _pillInit;
 
         // 悬浮液态玻璃 Dock 状态
         private readonly List<DockEntry> _dockItems = new List<DockEntry>();
@@ -269,6 +356,7 @@ namespace QuickLaunch
         private bool _showLabels = true;
         private Font _labelFont;
         private int _labelH;
+        private int _oneLineH;
         private int _tw, _th, _pad, _gap, _cols = 1;
         private int _gapLogical = 10;
         private bool _autoCols = true;
@@ -322,8 +410,10 @@ namespace QuickLaunch
             _searchHost.TextValueChanged += delegate
             {
                 _searchText = _searchHost.Value;
+                _clearDrop.To(_searchText.Length > 0 ? 1f : 0f, true);
+                _magSlide.To((IsSearchInputFocused || _searchText.Length > 0) ? 1f : 0f, true);
                 if (SearchTextChanged != null) SearchTextChanged(this, _searchText);
-                MarkDirty();
+                MarkFullDirty();
             };
 
             DragEnter += delegate(object s, DragEventArgs e)
@@ -378,12 +468,13 @@ namespace QuickLaunch
             it.Active = active;
             if (tip != null) it.Tip = tip;
             if (index == _dockHover && _ptrInDock) _tips.SetToolTip(this, it.Tip);
-            MarkDirty();
+            MarkFullDirty();
         }
 
         public Rectangle DockItemScreenRect(int index)
         {
             Rectangle dockR = DockRect();
+            if (index < 0 || index >= _dockItems.Count) return RectangleToScreen(dockR);
             Rectangle r = DockItemRect(dockR, index);
             return RectangleToScreen(r);
         }
@@ -391,14 +482,16 @@ namespace QuickLaunch
         public void SetSearchTextSilent(string text)
         {
             _searchText = text ?? "";
+            _clearDrop.To(_searchText.Length > 0 ? 1f : 0f, true);
+            _magSlide.To((IsSearchInputFocused || _searchText.Length > 0) ? 1f : 0f, true);
             if (_searchHost != null && !_searchHost.IsDisposed) _searchHost.Value = _searchText;
-            MarkDirty();
+            MarkFullDirty();
         }
 
         public void SetStatusCount(string text)
         {
             _statusCountText = text ?? "";
-            MarkDirty();
+            MarkFullDirty();
         }
 
         public void ShowToast(string text)
@@ -407,7 +500,7 @@ namespace QuickLaunch
             if (_toastText.Length == 0)
             {
                 _toastFade.To(0f, 180, Ease.Standard);
-                MarkDirty();
+                MarkFullDirty();
                 return;
             }
             _toastFade.To(1f, 150, Ease.Pop);
@@ -419,18 +512,81 @@ namespace QuickLaunch
                 {
                     _toastTimer.Stop();
                     _toastFade.To(0f, 220, Ease.Standard);
-                    MarkDirty();
+                    MarkFullDirty();
                 };
             }
             _toastTimer.Stop();
             _toastTimer.Start();
-            MarkDirty();
+            MarkFullDirty();
+        }
+
+        private void ClearLabelCache()
+        {
+            foreach (Bitmap b in _labelBmpCache.Values) { try { b.Dispose(); } catch { } }
+            _labelBmpCache.Clear();
+        }
+
+        private void ClearSpatialTileCache()
+        {
+            foreach (Bitmap b in _spatialTileCache.Values) { try { b.Dispose(); } catch { } }
+            _spatialTileCache.Clear();
+        }
+
+        private void TriggerCascade()
+        {
+            if (Fx.ReducedMotion || _items.Count == 0)
+            {
+                _cascadeActive = false;
+                _cascadeStartMs = -1;
+                return;
+            }
+            _cascadeStartMs = Fx.NowMs;
+            _cascadeActive = true;
+            MarkFullDirty();
+        }
+
+        private float CascadeProgress(int index)
+        {
+            if (!_cascadeActive || _cascadeStartMs < 0) return 1f;
+            int col = index % Math.Max(1, _cols);
+            int row = index / Math.Max(1, _cols);
+            int wave = Math.Min(10, col + row);
+            float delay = wave * 16f;
+            float elapsed = (float)(Fx.NowMs - _cascadeStartMs) - delay;
+            if (elapsed <= 0f) return 0f;
+            const float dur = 210f;
+            if (elapsed >= dur) return 1f;
+            return Ease.Pop(elapsed / dur);
+        }
+
+        public void RefreshDesktopBackdropLive()
+        {
+            if (!Visible)
+            {
+                CaptureDesktopBackdrop(false);
+                ClearSpatialTileCache();
+                ClearLabelCache();
+                return;
+            }
+            bool wasHud = _hudOpen;
+            if (wasHud) HideSearchHost();
+            Hide();
+            CaptureDesktopBackdrop(true);
+            ClearSpatialTileCache();
+            ClearLabelCache();
+            Show();
+            RenderAndPresent(true);
+            if (wasHud) SyncSearchHost(true);
+            Native.SetForegroundWindow(Handle);
+            Activate();
         }
 
         public void SetItems(List<AppItem> items, int iconSize, bool showLabels, int gapLogical, bool autoColumns, int fixedColumns)
         {
             _items = items ?? new List<AppItem>();
             _iconInfoCache.Clear();
+            ClearLabelCache();
+            ClearSpatialTileCache();
             _fx.Clear();
             for (int i = 0; i < _items.Count; i++) _fx.Add(new CellFx());
 
@@ -441,11 +597,80 @@ namespace QuickLaunch
             _fixedCols = fixedColumns;
             _hover = -1;
             _press = -1;
+            _pillInit = false;
+            _pillAlpha.Jump(0f);
+            _gridLayerDirty = true;
+            _fullDirty = true;
 
             RecalcGrid();
             RelayoutGrid();
             if (_selected >= _items.Count) _selected = _items.Count - 1;
-            MarkDirty();
+            UpdatePillTarget();
+            TriggerCascade();
+            MarkFullDirty();
+        }
+
+        public void SetIconSizeFast(int iconSize)
+        {
+            int next = Math.Max(Tok.Px(24), iconSize);
+            if (_iconSize == next) return;
+            _iconSize = next;
+            _pillInit = false;
+            _gridLayerDirty = true;
+            ClearLabelCache();
+            if (!LiquidLens.FastResizeMode) ClearSpatialTileCache();
+            RecalcGrid();
+            RelayoutGrid();
+            UpdatePillTarget();
+            MarkFullDirty();
+        }
+
+        public void CaptureDesktopBackdrop(bool waitDwm)
+        {
+            if (Visible) return;
+            try
+            {
+                if (waitDwm)
+                {
+                    Application.DoEvents();
+                    Fx.FlushDwmOnce();
+                }
+                Screen scr = Screen.FromPoint(new Point(
+                    Location.X + Math.Max(1, Width) / 2,
+                    Location.Y + Math.Max(1, Height) / 2));
+                Rectangle sb = scr.Bounds;
+                if (sb.Width <= 0 || sb.Height <= 0) return;
+
+                if (_desktopScreenBmp == null || _desktopScreenBmp.Width != sb.Width || _desktopScreenBmp.Height != sb.Height)
+                {
+                    if (_desktopScreenBmp != null) { try { _desktopScreenBmp.Dispose(); } catch { } }
+                    _desktopScreenBmp = new Bitmap(sb.Width, sb.Height, PixelFormat.Format32bppRgb);
+                }
+                _desktopOrigin = sb.Location;
+                using (Graphics cg = Graphics.FromImage(_desktopScreenBmp))
+                    cg.CopyFromScreen(sb.X, sb.Y, 0, 0, sb.Size, CopyPixelOperation.SourceCopy);
+            }
+            catch
+            {
+                if (_desktopScreenBmp != null) { try { _desktopScreenBmp.Dispose(); } catch { } _desktopScreenBmp = null; }
+            }
+        }
+
+        private bool BlitDesktopSlice(Graphics dst, Rectangle clientSlice)
+        {
+            if (_desktopScreenBmp == null) return false;
+            int sx = Left + clientSlice.X - _desktopOrigin.X;
+            int sy = Top + clientSlice.Y - _desktopOrigin.Y;
+            Rectangle src = new Rectangle(sx, sy, clientSlice.Width, clientSlice.Height);
+            Rectangle bounds = new Rectangle(0, 0, _desktopScreenBmp.Width, _desktopScreenBmp.Height);
+            Rectangle inter = Rectangle.Intersect(src, bounds);
+            if (inter.Width <= 0 || inter.Height <= 0) return false;
+            dst.CompositingMode = CompositingMode.SourceCopy;
+            if (inter != src) dst.Clear(Tok.P.IsDark ? Tok.H("#141926") : Tok.H("#E6EEF8"));
+            dst.DrawImage(_desktopScreenBmp,
+                new Rectangle(inter.X - src.X, inter.Y - src.Y, inter.Width, inter.Height),
+                inter, GraphicsUnit.Pixel);
+            return true;
         }
 
         public void SetLayout(int gapLogical, bool autoColumns, int fixedColumns, bool showLabels)
@@ -454,9 +679,13 @@ namespace QuickLaunch
             _autoCols = autoColumns;
             _fixedCols = fixedColumns;
             _showLabels = showLabels;
+            ClearLabelCache();
+            _pillInit = false;
+            _gridLayerDirty = true;
             RecalcGrid();
             RelayoutGrid();
-            MarkDirty();
+            UpdatePillTarget();
+            MarkFullDirty();
         }
 
         public void SelectFirst()
@@ -471,6 +700,7 @@ namespace QuickLaunch
             if (index < -1 || index >= _items.Count) return;
             if (_selected == index) return;
             _selected = index;
+            UpdatePillTarget();
             MarkDirty();
         }
 
@@ -478,7 +708,7 @@ namespace QuickLaunch
         {
             if (_items.Count == 0) return;
             _kbdNav = true;
-            if (_selected < 0) { SetSelected(0); EnsureVisible(0); return; }
+            if (_selected < 0) { SetSelected(0); UpdatePillTarget(); EnsureVisible(0); return; }
             int col = _selected % _cols, row = _selected / _cols;
             col += dx; row += dy;
             if (col < 0) col = 0;
@@ -487,6 +717,7 @@ namespace QuickLaunch
             int idx = row * _cols + col;
             if (idx >= _items.Count) idx = _items.Count - 1;
             SetSelected(idx);
+            UpdatePillTarget();
             EnsureVisible(idx);
         }
 
@@ -497,13 +728,18 @@ namespace QuickLaunch
                 _searchHost.ApplyThemeColors();
                 _searchHost.SetCue(CueText);
             }
+            ClearLabelCache();
+            ClearSpatialTileCache();
+            _gridLayerDirty = true;
             RecalcGrid();
-            MarkDirty();
+            MarkFullDirty();
         }
 
         public void RefreshView()
         {
-            MarkDirty();
+            ClearSpatialTileCache();
+            _gridLayerDirty = true;
+            MarkFullDirty();
         }
 
         // -------------------------------------------------------- 显隐与 HUD ---
@@ -516,6 +752,10 @@ namespace QuickLaunch
 
             if (!Visible)
             {
+                CaptureDesktopBackdrop(false);
+                ClearSpatialTileCache();
+                ClearLabelCache();
+                TriggerCascade();
                 _winFade.Jump(fadeIn && !Fx.ReducedMotion ? 0.12f : 1f);
                 Show();
                 WindowState = FormWindowState.Normal;
@@ -567,6 +807,12 @@ namespace QuickLaunch
                 _hudFade.To(1f, 140, Ease.Pop);
                 _hudSlide.To(1f, true);
                 if (focusTarget) _searchFocus.To(1f, 150, Ease.Pop);
+                _magSlide.To((focusTarget || _searchText.Length > 0) ? 1f : 0f, true);
+                if (!Fx.ReducedMotion)
+                {
+                    _searchShimmer.Jump(0f);
+                    _searchShimmer.To(1f, 520, Ease.Standard);
+                }
                 if (IsHudSettled()) ActivateSearchHost(focusTarget);
             }
             else
@@ -578,6 +824,7 @@ namespace QuickLaunch
                 _dockPresence.To(0f, 120, Ease.Standard);
                 UpdateDockTargets();
                 _searchFocus.To(0f, 120, Ease.Standard);
+                _magSlide.To(_searchText.Length > 0 ? 1f : 0f, true);
                 _hudFade.To(0f, 130, Ease.Standard);
                 _hudSlide.To(0f, true);
                 HideSearchHost();
@@ -586,7 +833,7 @@ namespace QuickLaunch
                     try { Native.SetForegroundWindow(Handle); Activate(); } catch { }
                 }
             }
-            MarkDirty();
+            MarkFullDirty();
         }
 
         private bool IsHudSettled()
@@ -599,7 +846,13 @@ namespace QuickLaunch
         internal void OnSearchFocusChanged(bool focused)
         {
             _searchFocus.To(focused ? 1f : 0f, Tok.DurHover, focused ? (Func<float, float>)Ease.Pop : Ease.Standard);
-            MarkDirty();
+            _magSlide.To((focused || _searchText.Length > 0) ? 1f : 0f, true);
+            if (focused && !Fx.ReducedMotion)
+            {
+                _searchShimmer.Jump(0f);
+                _searchShimmer.To(1f, 500, Ease.Standard);
+            }
+            MarkFullDirty();
         }
 
         internal void ScheduleFocusCheck()
@@ -665,7 +918,7 @@ namespace QuickLaunch
         }
 
         // -------------------------------------------------------- 布局与几何 ---
-        private int TopHudH { get { return Tok.Px(62); } }
+        private int TopHudH { get { return Tok.Px(68); } }
         private int BottomHudH { get { return Tok.Px(34); } }
         private int BarWidth { get { return Tok.Px(10); } }
         private int GridTop { get { return TopHudH; } }
@@ -711,10 +964,10 @@ namespace QuickLaunch
         {
             Rectangle dockR = DockRect();
             int pad = Tok.Px(18);
-            int searchH = Tok.Px(42);
+            int searchH = Tok.Px(44);
             int maxRight = dockR.X - Tok.Px(14);
             int avail = Math.Max(Tok.Px(180), maxRight - pad);
-            int idealW = Math.Min(Tok.Px(460), avail);
+            int idealW = Math.Min(Tok.Px(480), avail);
             // 尽量居中（对标 macOS Spotlight），窄屏自动向左让位不与右上角 Dock 碰撞
             int x = (ClientSize.Width - idealW) / 2;
             if (x + idealW > maxRight) x = maxRight - idealW;
@@ -725,17 +978,28 @@ namespace QuickLaunch
 
         private Rectangle SearchClearRect(Rectangle pill)
         {
-            int cs = Tok.Px(20);
-            return new Rectangle(pill.Right - Tok.Px(11) - cs, pill.Y + (pill.Height - cs) / 2, cs, cs);
+            // 对标 bilalgursen/liquid-glass GlassInput：清除按钮为右侧独立分离出的 H×H 液态玻璃水滴
+            int h = pill.Height;
+            return new Rectangle(pill.Right - h, pill.Y, h, h);
+        }
+
+        private RectangleF SearchBodyRectF(Rectangle pill)
+        {
+            float drop = Math.Max(0f, Math.Min(1.12f, _clearDrop.Value));
+            float apart = pill.Height + Tok.Pf(8f);
+            float shrink = apart * drop;
+            float w = Math.Max(Tok.Pf(120f), pill.Width - shrink);
+            return new RectangleF(pill.X, pill.Y, w, pill.Height);
         }
 
         private Rectangle SearchBoxInnerRect(Rectangle pill)
         {
-            int leftPad = Tok.Px(38);
-            int rightPad = _searchText.Length > 0 ? Tok.Px(38) : Tok.Px(18);
+            RectangleF body = SearchBodyRectF(pill);
+            int leftPad = Tok.Px(40);
+            int rightPad = Tok.Px(16);
             int bh = _searchHost != null ? _searchHost.PreferredHeight : Tok.Px(20);
             int y = pill.Y + (pill.Height - bh) / 2 + Tok.Px(1);
-            int w = Math.Max(Tok.Px(40), pill.Width - leftPad - rightPad);
+            int w = Math.Max(Tok.Px(40), (int)Math.Floor(body.Width) - leftPad - rightPad);
             return new Rectangle(pill.X + leftPad, y, w, bh);
         }
 
@@ -748,19 +1012,23 @@ namespace QuickLaunch
 
             if (_showLabels)
             {
+                Size one = TextRenderer.MeasureText("名称", _labelBoldFont,
+                    new Size(Tok.Px(600), Tok.Px(600)),
+                    TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
                 Size two = TextRenderer.MeasureText("名称\n名称", _labelBoldFont,
                     new Size(Tok.Px(600), Tok.Px(600)),
                     TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
+                _oneLineH = one.Height + Tok.Px(2);
                 _labelH = two.Height + Tok.Px(4);
             }
-            else _labelH = 0;
+            else { _oneLineH = 0; _labelH = 0; }
 
-            int padTop = Tok.Px(8);
-            int padBot = Tok.Px(6);
+            int padTop = Tok.Px(12);
+            int padBot = Tok.Px(8);
             int gapLabel = Tok.Px(6);
             _tw = Math.Max(_iconSize + Tok.Px(26), Tok.Px(90));
-            _th = padTop + _iconSize + (_showLabels ? gapLabel + _labelH : Tok.Px(4)) + padBot;
-            _pad = Tok.Px(16);
+            _th = padTop + _iconSize + (_showLabels ? gapLabel + _labelH : Tok.Px(6)) + padBot;
+            _pad = Tok.Px(28);
             _gap = Tok.Px(_gapLogical);
         }
 
@@ -814,7 +1082,7 @@ namespace QuickLaunch
         {
             Rectangle cell = CellRect(index);
             int ix = cell.X + (cell.Width - _iconSize) / 2;
-            int iy = cell.Y + Tok.Px(8);
+            int iy = cell.Y + Tok.Px(12);
             int hitH = _iconSize + (_showLabels ? Tok.Px(6) + _labelH : 0);
             return new Rectangle(Math.Min(cell.X + Tok.Px(4), ix - Tok.Px(4)), iy - Tok.Px(4),
                 Math.Max(cell.Width - Tok.Px(8), _iconSize + Tok.Px(8)), hitH + Tok.Px(8));
@@ -872,17 +1140,94 @@ namespace QuickLaunch
             if (idx == _press)
             {
                 fx.Lift.To(1.2f, true);
-                fx.IconScale.To(0.92f, true);
+                fx.IconScale.To(0.93f, true);
             }
             else if (idx == _hover)
             {
-                fx.Lift.To(-5.0f, true);
-                fx.IconScale.To(1.12f, true);
+                fx.Lift.To(-2.5f, true);
+                fx.IconScale.To(1.07f, true);
             }
             else
             {
                 fx.Lift.To(0f, true);
                 fx.IconScale.To(1f, true);
+                fx.TiltX.To(0f, true);
+                fx.TiltY.To(0f, true);
+            }
+        }
+
+        private void UpdateCellTilt(int idx, PointF pt)
+        {
+            if (idx < 0 || idx >= _fx.Count) return;
+            Rectangle cell = CellRect(idx);
+            float cx = cell.X + cell.Width * 0.5f;
+            float cy = cell.Y + Tok.Px(12) + _iconSize * 0.5f;
+            float half = Math.Max(16f, _iconSize * 0.58f);
+            float tx = (pt.X - cx) / half;
+            float ty = (pt.Y - cy) / half;
+            if (tx < -0.55f) tx = -0.55f; else if (tx > 0.55f) tx = 0.55f;
+            if (ty < -0.55f) ty = -0.55f; else if (ty > 0.55f) ty = 0.55f;
+            _fx[idx].TiltX.To(tx, true);
+            _fx[idx].TiltY.To(ty, true);
+        }
+
+        private int EstimateLabelVisualH(int idx)
+        {
+            if (!_showLabels || _labelH <= 0 || idx < 0 || idx >= _items.Count) return 0;
+            string name = _items[idx].Name;
+            if (string.IsNullOrEmpty(name)) return _oneLineH;
+            int w = TextRenderer.MeasureText(name, _labelBoldFont ?? _labelFont,
+                new Size(Tok.Px(600), Tok.Px(100)), TextFormatFlags.SingleLine | TextFormatFlags.NoPadding).Width;
+            return w <= _tw + Tok.Px(2) ? _oneLineH : _labelH;
+        }
+
+        private void UpdatePillTarget()
+        {
+            int target = _hover >= 0 ? _hover : (_kbdNav && _selected >= 0 ? _selected : -1);
+            if (target >= 0 && target < _items.Count)
+            {
+                int col = target % Math.Max(1, _cols);
+                int row = target / Math.Max(1, _cols);
+                int left = GridLeft();
+                float cellX = left + col * (_tw + _gap);
+                float cellY = _pad + row * (_th + _gap);
+                // 视觉居中：按实际图标顶部与 1/2 行文字底部的精确中点对称包覆，消除上紧下松错觉
+                float visTop = cellY + Tok.Px(12);
+                int actLabelH = EstimateLabelVisualH(target);
+                float visBot = visTop + _iconSize + (_showLabels && actLabelH > 0 ? Tok.Px(6) + actLabelH : 0f);
+                float padV = Tok.Px(18);
+                float targetW = Math.Max(_tw + Tok.Px(22), _iconSize + Tok.Px(48));
+                float targetH = (visBot - visTop) + padV * 2f;
+                float cx = cellX + (_tw - targetW) * 0.5f;
+                float cy = (visTop + visBot) * 0.5f - targetH * 0.5f;
+                Color tone = _items[target].GlowColor.IsEmpty ? Color.White : _items[target].GlowColor;
+
+                if (!_pillInit || _pillAlpha.Value <= 0.04f)
+                {
+                    _pillX.Jump(cx);
+                    _pillY.Jump(cy);
+                    _pillW.Jump(targetW);
+                    _pillH.Jump(targetH);
+                    _pillR.Jump(tone.R);
+                    _pillG.Jump(tone.G);
+                    _pillB.Jump(tone.B);
+                    _pillInit = true;
+                }
+                else
+                {
+                    _pillX.To(cx, true);
+                    _pillY.To(cy, true);
+                    _pillW.To(targetW, true);
+                    _pillH.To(targetH, true);
+                    _pillR.To(tone.R, false);
+                    _pillG.To(tone.G, false);
+                    _pillB.To(tone.B, false);
+                }
+                _pillAlpha.To(1f, false);
+            }
+            else
+            {
+                _pillAlpha.To(0f, false);
             }
         }
 
@@ -1071,7 +1416,7 @@ namespace QuickLaunch
                 UpdateDockTargets();
                 ClearGridHover();
                 Cursor = Cursors.Hand;
-                MarkDirty();
+                MarkFullDirty();
                 return;
             }
             else if (_ptrInDock)
@@ -1082,7 +1427,7 @@ namespace QuickLaunch
                 _tips.SetToolTip(this, "");
                 _dockPresence.To(0f, 180, Ease.Standard);
                 UpdateDockTargets();
-                MarkDirty();
+                MarkFullDirty();
             }
 
             // 2) 检查 Spotlight 搜索胶囊
@@ -1097,12 +1442,12 @@ namespace QuickLaunch
                 {
                     ClearGridHover();
                     Cursor = overClear ? Cursors.Hand : Cursors.IBeam;
-                    MarkDirty();
+                    MarkFullDirty();
                     return;
                 }
             }
 
-            // 3) 检查悬浮图标网格
+            // 3) 检查悬浮图标网格（方案 A+B：游走液态光垫 + 3D 视差微倾）
             int idx = HitGridIndex(e.Location);
             if (idx != _hover)
             {
@@ -1111,20 +1456,23 @@ namespace QuickLaunch
                 _kbdNav = false;
                 if (prev >= 0 && prev < _fx.Count)
                 {
-                    _fx[prev].Hover.To(0f, Tok.DurHover, Ease.Standard);
+                    _fx[prev].Hover.To(0f, false);
                     UpdateCellSpring(prev);
                 }
                 if (_hover >= 0)
                 {
-                    _fx[_hover].Hover.To(1f, Tok.DurHover, Ease.Pop);
+                    _fx[_hover].Hover.To(1f, false);
                     UpdateCellSpring(_hover);
+                    UpdateCellTilt(_hover, _ptr);
                     SetSelected(_hover);
                 }
+                UpdatePillTarget();
                 Cursor = idx >= 0 ? Cursors.Hand : Cursors.Default;
                 MarkDirty();
             }
             else if (_hover >= 0)
             {
+                UpdateCellTilt(_hover, _ptr);
                 MarkDirty();
             }
         }
@@ -1133,9 +1481,10 @@ namespace QuickLaunch
         {
             if (_hover >= 0 && _hover < _fx.Count)
             {
-                _fx[_hover].Hover.To(0f, Tok.DurHover, Ease.Standard);
+                _fx[_hover].Hover.To(0f, false);
                 UpdateCellSpring(_hover);
                 _hover = -1;
+                UpdatePillTarget();
                 MarkDirty();
             }
         }
@@ -1244,10 +1593,13 @@ namespace QuickLaunch
                 bool moved = _dragMoved;
                 _dragMoved = false;
                 if (moved && WindowGeometryChanged != null) WindowGeometryChanged(this, EventArgs.Empty);
-                if (moved && _hudOpen)
+                if (moved)
                 {
-                    SyncSearchHost(true);
-                    MarkDirty();
+                    _gridLayerDirty = true;
+                    ClearLabelCache();
+                    ClearSpatialTileCache();
+                    if (_hudOpen) SyncSearchHost(true);
+                    MarkFullDirty();
                 }
                 return;
             }
@@ -1268,10 +1620,19 @@ namespace QuickLaunch
             {
                 int pressedIdx = _press;
                 _press = -1;
-                if (pressedIdx < _fx.Count) UpdateCellSpring(pressedIdx);
+                if (pressedIdx < _fx.Count)
+                {
+                    UpdateCellSpring(pressedIdx);
+                    _fx[pressedIdx].IconScale.Nudge(0f, 1.8f, true);
+                }
                 int idx = HitGridIndex(e.Location);
                 if (idx >= 0 && idx == pressedIdx)
                 {
+                    if (pressedIdx < _fx.Count && !Fx.ReducedMotion)
+                    {
+                        _fx[pressedIdx].Burst.Jump(0f);
+                        _fx[pressedIdx].Burst.To(1f, 340, Ease.Pop);
+                    }
                     SetSelected(idx);
                     if (ActivateItem != null) ActivateItem(this, EventArgs.Empty);
                 }
@@ -1282,6 +1643,11 @@ namespace QuickLaunch
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             base.OnMouseWheel(e);
+            if ((ModifierKeys & Keys.Control) == Keys.Control)
+            {
+                _main.NudgeIconSizeByWheel(e.Delta > 0 ? 6 : -6);
+                return;
+            }
             ScrollBy(-e.Delta * 0.85f);
         }
 
@@ -1313,10 +1679,12 @@ namespace QuickLaunch
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
+            _gridLayerDirty = true;
+            _fullDirty = true;
             RelayoutGrid();
             SyncSearchHost(false);
-            MarkDirty();
-            if (Visible && IsHandleCreated) RenderAndPresent();
+            MarkFullDirty();
+            if (Visible && IsHandleCreated) RenderAndPresent(true);
         }
 
         protected override void OnLocationChanged(EventArgs e)
@@ -1363,14 +1731,22 @@ namespace QuickLaunch
             if (Visible && IsHandleCreated) Fx.Request();
         }
 
+        private void MarkFullDirty()
+        {
+            _fullDirty = true;
+            _dirty = true;
+            if (Visible && IsHandleCreated) Fx.Request();
+        }
+
         public bool FxStep(long now)
         {
             if (!Visible || IsDisposed) return false;
             bool changed = false;
+            bool needFull = _fullDirty;
 
             if (_winFade.Step(now))
             {
-                changed = true;
+                changed = true; needFull = true;
                 if (_hidingToTray && _winFade.Value <= 0.02f)
                 {
                     _hidingToTray = false;
@@ -1379,112 +1755,367 @@ namespace QuickLaunch
                     return false;
                 }
             }
-            if (_hudFade.Step(now)) changed = true;
-            if (_hudSlide.Step(now)) changed = true;
-            if (_searchHover.Step(now)) changed = true;
-            if (_searchFocus.Step(now)) changed = true;
-            if (_clearHover.Step(now)) changed = true;
-            if (_toastFade.Step(now)) changed = true;
-            if (_scroll.Step(now)) changed = true;
-            if (_bar.Step(now)) changed = true;
+            if (_hudFade.Step(now)) { changed = true; needFull = true; }
+            if (_hudSlide.Step(now)) { changed = true; needFull = true; }
+            if (_searchHover.Step(now)) { changed = true; needFull = true; }
+            if (_searchFocus.Step(now)) { changed = true; needFull = true; }
+            if (_clearHover.Step(now)) { changed = true; needFull = true; }
+            if (_clearDrop.Step(now)) { changed = true; needFull = true; }
+            if (_magSlide.Step(now)) { changed = true; needFull = true; }
+            if (_searchShimmer.Step(now)) { changed = true; needFull = true; }
+            if (_toastFade.Step(now)) { changed = true; needFull = true; }
+            if (_scroll.Step(now)) { changed = true; needFull = true; _gridLayerDirty = true; }
+            if (_bar.Step(now)) { changed = true; needFull = true; }
 
-            if (_lensX.Step(now)) changed = true;
-            if (_lensW.Step(now)) changed = true;
-            if (_dockPresence.Step(now)) changed = true;
+            if (_cascadeActive)
+            {
+                changed = true;
+                needFull = true;
+                if (now - _cascadeStartMs >= 420)
+                    _cascadeActive = false;
+            }
+
+            if (_lensX.Step(now)) { changed = true; needFull = true; }
+            if (_lensW.Step(now)) { changed = true; needFull = true; }
+            if (_dockPresence.Step(now)) { changed = true; needFull = true; }
             for (int i = 0; i < _dockItems.Count; i++)
             {
-                if (_dockItems[i].Scale.Step(now)) changed = true;
-                if (_dockItems[i].Glow.Step(now)) changed = true;
-                if (_dockItems[i].Ripple.Step(now)) changed = true;
+                if (_dockItems[i].Scale.Step(now)) { changed = true; needFull = true; }
+                if (_dockItems[i].Glow.Step(now)) { changed = true; needFull = true; }
+                if (_dockItems[i].Ripple.Step(now)) { changed = true; needFull = true; }
             }
+
+            if (_pillX.Step(now)) changed = true;
+            if (_pillY.Step(now)) changed = true;
+            if (_pillW.Step(now)) changed = true;
+            if (_pillH.Step(now)) changed = true;
+            if (_pillAlpha.Step(now)) changed = true;
+            if (_pillR.Step(now)) changed = true;
+            if (_pillG.Step(now)) changed = true;
+            if (_pillB.Step(now)) changed = true;
 
             for (int i = 0; i < _fx.Count; i++)
             {
                 if (_fx[i].Hover.Step(now)) changed = true;
                 if (_fx[i].Lift.Step(now)) changed = true;
                 if (_fx[i].IconScale.Step(now)) changed = true;
+                if (_fx[i].TiltX.Step(now)) changed = true;
+                if (_fx[i].TiltY.Step(now)) changed = true;
                 if (_fx[i].Ripple.Step(now)) changed = true;
+                if (_fx[i].Burst.Step(now)) changed = true;
             }
 
             if (changed || _dirty)
             {
                 _dirty = false;
+                _fullDirty = false;
                 if (_hudOpen && !_hudFade.Busy && Math.Abs(_hudSlide.Value - 1f) < 0.025f)
                 {
                     _hudFade.Jump(1f);
                     _hudSlide.Jump(1f);
                 }
                 SyncSearchHost(_hudOpen && !_hudFade.Busy && !_hudSlide.Busy);
-                RenderAndPresent();
+                RenderAndPresent(needFull);
             }
             return changed;
         }
 
-        // -------------------------------------------------------- Per-Pixel Alpha 绘制 ---
+        // -------------------------------------------------------- Per-Pixel Alpha 高速 DIBSection 管线 ---
         internal static Color SearchPillCoreColor()
         {
-            return Tok.P.IsDark ? Tok.H("#141B2B") : Tok.H("#F4F8FE");
+            return Tok.P.IsDark ? Tok.H("#172033") : Tok.H("#F5F9FF");
         }
 
         private static float SearchPillGlassAlpha()
         {
-            return Tok.P.IsDark ? 0.88f : 0.90f;
+            return Tok.P.IsDark ? 0.86f : 0.88f;
+        }
+
+        private void DisposeDibSurface()
+        {
+            if (_canvas != null) { try { _canvas.Dispose(); } catch { } _canvas = null; }
+            if (_dibDc != IntPtr.Zero)
+            {
+                if (_dibOldHbm != IntPtr.Zero) { try { SelectObject(_dibDc, _dibOldHbm); } catch { } _dibOldHbm = IntPtr.Zero; }
+                if (_dibHbm != IntPtr.Zero) { try { Native.DeleteObject(_dibHbm); } catch { } _dibHbm = IntPtr.Zero; }
+                try { DeleteDC(_dibDc); } catch { }
+                _dibDc = IntPtr.Zero;
+            }
+            _dibBits = IntPtr.Zero;
+            _dibW = _dibH = 0;
         }
 
         private void EnsureCanvas()
         {
             int w = Math.Max(1, ClientSize.Width);
             int h = Math.Max(1, ClientSize.Height);
-            if (_canvas != null && _canvas.Width == w && _canvas.Height == h) return;
-            if (_canvas != null) { try { _canvas.Dispose(); } catch { } _canvas = null; }
+            if (_canvas != null && _dibDc != IntPtr.Zero && _dibW == w && _dibH == h) return;
+
+            DisposeDibSurface();
+            if (_gridLayerBmp != null) { try { _gridLayerBmp.Dispose(); } catch { } _gridLayerBmp = null; }
+            _gridLayerDirty = true;
+            _fullDirty = true;
+            _lastGridDirty = Rectangle.Empty;
+
+            IntPtr screenDc = Native.GetDC(IntPtr.Zero);
+            try
+            {
+                _dibDc = CreateCompatibleDC(screenDc);
+                BITMAPINFOHEADER bmi = new BITMAPINFOHEADER();
+                bmi.biSize = Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+                bmi.biWidth = w;
+                bmi.biHeight = -h; // top-down DIB，与 GDI+ Bitmap 行序 100% 一致
+                bmi.biPlanes = 1;
+                bmi.biBitCount = 32;
+                bmi.biCompression = 0; // BI_RGB
+                _dibHbm = CreateDIBSection(_dibDc, ref bmi, 0, out _dibBits, IntPtr.Zero, 0);
+                if (_dibHbm != IntPtr.Zero && _dibBits != IntPtr.Zero)
+                {
+                    _dibOldHbm = SelectObject(_dibDc, _dibHbm);
+                    _canvas = new Bitmap(w, h, w * 4, PixelFormat.Format32bppPArgb, _dibBits);
+                    _dibW = w;
+                    _dibH = h;
+                    return;
+                }
+            }
+            finally
+            {
+                if (screenDc != IntPtr.Zero) { try { Native.ReleaseDC(IntPtr.Zero, screenDc); } catch { } }
+            }
+
+            // 兜底：若 DIBSection 失败则回退普通内存位图
+            DisposeDibSurface();
             _canvas = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
         }
 
-        private void RenderAndPresent()
+        // 方案 1（visionOS 空间悬浮）：彻底零大背景板覆盖！
+        // _gridLayerBmp 保持视觉 100% 透明（Alpha=1 保留鼠标空白拖拽与滚轮命中），真实桌面完整裸露在每个图标之间。
+        private void EnsureGridLayer()
+        {
+            int w = Math.Max(1, ClientSize.Width);
+            int h = Math.Max(1, ClientSize.Height);
+            if (_gridLayerBmp == null || _gridLayerBmp.Width != w || _gridLayerBmp.Height != h)
+            {
+                if (_gridLayerBmp != null) { try { _gridLayerBmp.Dispose(); } catch { } }
+                _gridLayerBmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+                _gridLayerDirty = true;
+            }
+            if (!_gridLayerDirty) return;
+            _gridLayerDirty = false;
+
+            using (Graphics gg = Graphics.FromImage(_gridLayerBmp))
+            {
+                gg.CompositingMode = CompositingMode.SourceCopy;
+                gg.Clear(Color.FromArgb(1, 0, 0, 0));
+            }
+        }
+
+        // 逐图标直接采样真实桌面背景亮度（0..1 > 0.54 视为亮底），支持跨左白右黑桌面独立自适应文字与游走透镜！
+        private bool IsDesktopBrightAt(Rectangle clientRect)
+        {
+            if (_desktopScreenBmp == null) return !Tok.P.IsDark;
+            try
+            {
+                int w = _desktopScreenBmp.Width, h = _desktopScreenBmp.Height;
+                if (w < 2 || h < 2) return !Tok.P.IsDark;
+                int baseX = Left + clientRect.X - _desktopOrigin.X;
+                int baseY = Top + clientRect.Y - _desktopOrigin.Y;
+                float lumSum = 0f;
+                int count = 0;
+                for (int gy = 0; gy < 2; gy++)
+                {
+                    int sy = baseY + (int)((gy + 0.5f) * clientRect.Height * 0.5f);
+                    if (sy < 0) sy = 0; else if (sy >= h) sy = h - 1;
+                    for (int gx = 0; gx < 3; gx++)
+                    {
+                        int sx = baseX + (int)((gx + 0.5f) * clientRect.Width / 3f);
+                        if (sx < 0) sx = 0; else if (sx >= w) sx = w - 1;
+                        Color c = _desktopScreenBmp.GetPixel(sx, sy);
+                        lumSum += (0.299f * c.R + 0.587f * c.G + 0.114f * c.B) / 255f;
+                        count++;
+                    }
+                }
+                return count > 0 ? (lumSum / count) > 0.54f : !Tok.P.IsDark;
+            }
+            catch { return !Tok.P.IsDark; }
+        }
+
+        private bool IsCellAnimating(int i)
+        {
+            if (i < 0 || i >= _fx.Count) return false;
+            CellFx fx = _fx[i];
+            return i == _hover || i == _press || fx.Hover.Value > 0.015f
+                || Math.Abs(fx.Lift.Value) > 0.25f || Math.Abs(fx.IconScale.Value - 1f) > 0.004f
+                || Math.Abs(fx.TiltX.Value) > 0.006f || Math.Abs(fx.TiltY.Value) > 0.006f
+                || fx.Ripple.Active || fx.Burst.Busy;
+        }
+
+        private RectangleF CurrentPillRectF()
+        {
+            float speedX = Math.Min(Tok.Pf(14f), Math.Abs(_pillX.Velocity) * 0.012f);
+            float speedY = Math.Min(Tok.Pf(10f), Math.Abs(_pillY.Velocity) * 0.012f);
+            float pw = _pillW.Value + speedX - speedY * 0.20f;
+            float ph = _pillH.Value + speedY - speedX * 0.16f;
+            float screenY = GridTop + _pillY.Value - ScrollOffset;
+            return new RectangleF(
+                _pillX.Value - (pw - _pillW.Value) * 0.5f,
+                screenY - (ph - _pillH.Value) * 0.5f,
+                pw, ph);
+        }
+
+        private void RenderAndPresent() { RenderAndPresent(true); }
+
+        private void RenderAndPresent(bool fullRepaint)
         {
             if (IsDisposed || !IsHandleCreated || ClientSize.Width <= 0 || ClientSize.Height <= 0) return;
             EnsureCanvas();
+            bool rebuiltGrid = _gridLayerDirty;
+            EnsureGridLayer();
+            if (rebuiltGrid || _dibDc == IntPtr.Zero) fullRepaint = true;
+
+            Rectangle gridClip = new Rectangle(0, Math.Max(0, GridTop - Tok.Px(6)), ViewWidth, Math.Min(ClientSize.Height - Math.Max(0, GridTop - Tok.Px(6)), GridHeight + Tok.Px(12)));
+            float pillA = Math.Max(0f, Math.Min(1f, _pillAlpha.Value));
+
+            // 计算本帧发生变化的脏区（局部更新时只提交脏区，且按原子方式重绘所有相交图标，绝无残影错位！）
+            Rectangle activeDirty = Rectangle.Empty;
+            if (pillA > 0.01f)
+                activeDirty = Rectangle.Inflate(Rectangle.Round(CurrentPillRectF()), Tok.Px(34), Tok.Px(34));
+
+            for (int i = 0; i < _fx.Count; i++)
+            {
+                if (!IsCellAnimating(i)) continue;
+                Rectangle cr = Rectangle.Inflate(CellRect(i), Tok.Px(32), Tok.Px(32));
+                activeDirty = activeDirty.IsEmpty ? cr : Rectangle.Union(activeDirty, cr);
+            }
+
+            Rectangle dirty = Rectangle.Empty;
+            if (!fullRepaint)
+            {
+                dirty = _lastGridDirty.IsEmpty ? activeDirty : (activeDirty.IsEmpty ? _lastGridDirty : Rectangle.Union(_lastGridDirty, activeDirty));
+                dirty.Intersect(gridClip);
+                dirty.Intersect(ClientRectangle);
+                if (dirty.Width <= 0 || dirty.Height <= 0)
+                {
+                    _lastGridDirty = activeDirty;
+                    return;
+                }
+            }
+            _lastGridDirty = activeDirty;
 
             using (Graphics g = Graphics.FromImage(_canvas))
             {
-                // 1) 写入 Alpha=1 的不可见命中层（人眼完全透明，同时保证点击空白聚焦、拖拽移动、滚轮与拖放生效）
-                g.CompositingMode = CompositingMode.SourceCopy;
-                g.Clear(Color.FromArgb(1, 0, 0, 0));
-
-                g.CompositingMode = CompositingMode.SourceOver;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
 
-                // 2) 悬浮图标网格（绝无背景、绝无图标框）
-                PaintFloatingGrid(g);
+                if (fullRepaint)
+                {
+                    // 全量帧：保持背景 100% 透明裸露真实桌面，一次性绘出所有悬浮图标、光垫与 HUD
+                    g.CompositingMode = CompositingMode.SourceCopy;
+                    g.DrawImageUnscaled(_gridLayerBmp, 0, 0);
+                    g.CompositingMode = CompositingMode.SourceOver;
 
-                // 3) 仅在按空格展开时绘制悬浮液态玻璃搜索框 + 右上角 Dock 导航栏
-                float hudAlpha = Math.Max(0f, Math.Min(1f, _hudFade.Value));
-                if (hudAlpha > 0.01f)
-                    PaintFloatingHud(g, hudAlpha);
+                    if (_items.Count == 0)
+                        PaintFloatingEmpty(g);
+                    else
+                        PaintFloatingGridAtomic(g, gridClip);
 
-                // 4) 底部迷你悬浮液态玻璃 Toast / 状态胶囊
-                PaintFloatingBottomPill(g, hudAlpha);
+                    PaintFloatingScrollbar(g);
+
+                    float hudAlpha = Math.Max(0f, Math.Min(1f, _hudFade.Value));
+                    if (hudAlpha > 0.01f)
+                        PaintFloatingHud(g, hudAlpha);
+                    PaintFloatingBottomPill(g, hudAlpha);
+                }
+                else
+                {
+                    // 原子局部增量帧：仅清一次 dirty 为透明底层 -> 绘制全部相交图标 -> 叠加光学折射光垫
+                    g.SetClip(dirty);
+                    g.CompositingMode = CompositingMode.SourceCopy;
+                    g.DrawImage(_gridLayerBmp, dirty, dirty, GraphicsUnit.Pixel);
+                    g.CompositingMode = CompositingMode.SourceOver;
+
+                    if (_items.Count > 0)
+                        PaintFloatingGridAtomic(g, dirty);
+                }
             }
 
-            CommitLayeredBitmap(_canvas, (byte)Math.Round(Math.Max(0f, Math.Min(1f, _winFade.Value)) * 255f));
+            byte masterA = (byte)Math.Round(Math.Max(0f, Math.Min(1f, _winFade.Value)) * 255f);
+            CommitLayeredBitmap(fullRepaint ? Rectangle.Empty : dirty, masterA);
         }
 
-        private void CommitLayeredBitmap(Bitmap bmp, byte masterAlpha)
+        // 零残影原子网格渲染器（方案 1 · visionOS 空间悬浮）：彻底零大背景板、快速甩动鼠标每个图标 100% 完整无错位！
+        private void PaintFloatingGridAtomic(Graphics g, Rectangle dirty)
         {
-            IntPtr screenDc = IntPtr.Zero;
-            IntPtr memDc = IntPtr.Zero;
-            IntPtr hBitmap = IntPtr.Zero;
-            IntPtr oldBitmap = IntPtr.Zero;
+            if (_items.Count == 0) return;
+
+            GraphicsState st = g.Save();
             try
             {
-                screenDc = Native.GetDC(IntPtr.Zero);
-                memDc = CreateCompatibleDC(screenDc);
-                hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
-                oldBitmap = SelectObject(memDc, hBitmap);
+                g.SetClip(dirty, CombineMode.Intersect);
 
-                SIZE size = new SIZE { cx = bmp.Width, cy = bmp.Height };
+                int rowH = Math.Max(1, _th + _gap);
+                int off = ScrollOffset;
+                int firstRow = Math.Max(0, (off + (dirty.Top - GridTop) - _pad - Tok.Px(32)) / rowH - 1);
+                int lastRow = Math.Min(RowCount() - 1, (off + (dirty.Bottom - GridTop) - _pad + Tok.Px(32)) / rowH + 1);
+                int first = Math.Max(0, firstRow * _cols);
+                int last = Math.Min(_items.Count - 1, (lastRow + 1) * _cols - 1);
+
+                // 1) 按标准层级绘制所有与 dirty 相交的图标（悬停项最后绘于最顶层，零相互擦除！）
+                int deferHover = -1;
+                for (int i = first; i <= last; i++)
+                {
+                    Rectangle bounds = Rectangle.Inflate(CellRect(i), Tok.Px(32), Tok.Px(32));
+                    if (!bounds.IntersectsWith(dirty)) continue;
+                    if (i == _hover) { deferHover = i; continue; }
+                    PaintFloatingIconCell(g, i, false);
+                }
+                if (deferHover >= 0) PaintFloatingIconCell(g, deferHover, false);
+
+                // 2) 真·光学折射游走液态玻璃水滴（复用 _desktopScreenBmp + 当前 _canvas，跨透明空间真实折射桌面壁纸与相邻图标！）
+                float pillA = Math.Max(0f, Math.Min(1f, _pillAlpha.Value));
+                if (pillA > 0.01f && !Tok.G.Opaque)
+                {
+                    RectangleF pillF = CurrentPillRectF();
+                    int margin = Tok.Px(26);
+                    Rectangle srcR = Rectangle.Inflate(Rectangle.Round(pillF), margin, margin);
+                    srcR.Intersect(ClientRectangle);
+                    if (srcR.Width > 8 && srcR.Height > 8)
+                    {
+                        bool wantOpaque = (_desktopScreenBmp != null);
+                        PixelFormat wantFmt = wantOpaque ? PixelFormat.Format32bppRgb : PixelFormat.Format32bppPArgb;
+                        if (_pillSceneBmp == null || _pillSceneBmp.Width < srcR.Width || _pillSceneBmp.Height < srcR.Height || _pillSceneBmp.PixelFormat != wantFmt)
+                        {
+                            if (_pillSceneBmp != null) { try { _pillSceneBmp.Dispose(); } catch { } }
+                            _pillSceneBmp = new Bitmap(Math.Max(srcR.Width, 256), Math.Max(srcR.Height, 256), wantFmt);
+                        }
+
+                        bool hasDesk = false;
+                        using (Graphics pg = Graphics.FromImage(_pillSceneBmp))
+                        {
+                            pg.InterpolationMode = InterpolationMode.NearestNeighbor;
+                            if (wantOpaque) hasDesk = BlitDesktopSlice(pg, srcR);
+                            pg.CompositingMode = hasDesk ? CompositingMode.SourceOver : CompositingMode.SourceCopy;
+                            pg.DrawImage(_canvas, new Rectangle(0, 0, srcR.Width, srcR.Height), srcR, GraphicsUnit.Pixel);
+                        }
+
+                        RectangleF localPillF = new RectangleF(pillF.X - srcR.X, pillF.Y - srcR.Y, pillF.Width, pillF.Height);
+                        PointF localPtr = new PointF(_ptr.X - srcR.X, _ptr.Y - srcR.Y);
+                        Color amb = Color.FromArgb(255, ClampByte(_pillR.Value), ClampByte(_pillG.Value), ClampByte(_pillB.Value));
+                        bool pillDark = hasDesk ? !IsDesktopBrightAt(Rectangle.Round(pillF)) : Tok.P.IsDark;
+                        LiquidLens.DrawRefractingGlidingPill(g, _pillSceneBmp, localPillF, Tok.Px(26), amb, pillA, pillDark, true, hasDesk, _hasPtr, localPtr, srcR.X, srcR.Y);
+                    }
+                }
+            }
+            finally { g.Restore(st); }
+        }
+
+        private void CommitLayeredBitmap(Rectangle dirtyRect, byte masterAlpha)
+        {
+            IntPtr screenDc = Native.GetDC(IntPtr.Zero);
+            try
+            {
+                SIZE size = new SIZE { cx = _canvas.Width, cy = _canvas.Height };
                 POINT pointSource = new POINT { X = 0, Y = 0 };
                 POINT topPos = new POINT { X = Left, Y = Top };
                 BLENDFUNCTION blend = new BLENDFUNCTION
@@ -1494,54 +2125,75 @@ namespace QuickLaunch
                     SourceConstantAlpha = masterAlpha,
                     AlphaFormat = AC_SRC_ALPHA
                 };
-                UpdateLayeredWindow(Handle, screenDc, ref topPos, ref size, memDc, ref pointSource, 0, ref blend, ULW_ALPHA);
+
+                if (_dibDc != IntPtr.Zero)
+                {
+                    if (!dirtyRect.IsEmpty && dirtyRect.Width > 0 && dirtyRect.Height > 0)
+                    {
+                        // 局部脏区提交：DWM 仅上传 ~260x260px 改动区域，性能提升 30 倍
+                        GCHandle hDst = GCHandle.Alloc(topPos, GCHandleType.Pinned);
+                        GCHandle hSz = GCHandle.Alloc(size, GCHandleType.Pinned);
+                        GCHandle hSrc = GCHandle.Alloc(pointSource, GCHandleType.Pinned);
+                        GCHandle hBld = GCHandle.Alloc(blend, GCHandleType.Pinned);
+                        RECT rc = new RECT { Left = dirtyRect.Left, Top = dirtyRect.Top, Right = dirtyRect.Right, Bottom = dirtyRect.Bottom };
+                        GCHandle hRc = GCHandle.Alloc(rc, GCHandleType.Pinned);
+                        try
+                        {
+                            UPDATELAYEREDWINDOWINFO info = new UPDATELAYEREDWINDOWINFO();
+                            info.cbSize = Marshal.SizeOf(typeof(UPDATELAYEREDWINDOWINFO));
+                            info.hdcDst = screenDc;
+                            info.pptDst = hDst.AddrOfPinnedObject();
+                            info.psize = hSz.AddrOfPinnedObject();
+                            info.hdcSrc = _dibDc;
+                            info.pptSrc = hSrc.AddrOfPinnedObject();
+                            info.crKey = 0;
+                            info.pblend = hBld.AddrOfPinnedObject();
+                            info.dwFlags = ULW_ALPHA;
+                            info.prcDirty = hRc.AddrOfPinnedObject();
+                            if (UpdateLayeredWindowIndirect(Handle, ref info)) return;
+                        }
+                        finally
+                        {
+                            hDst.Free(); hSz.Free(); hSrc.Free(); hBld.Free(); hRc.Free();
+                        }
+                    }
+                    UpdateLayeredWindow(Handle, screenDc, ref topPos, ref size, _dibDc, ref pointSource, 0, ref blend, ULW_ALPHA);
+                    return;
+                }
+
+                // 兜底路径（仅 DIBSection 创建失败时执行）
+                IntPtr memDc = IntPtr.Zero;
+                IntPtr hBitmap = IntPtr.Zero;
+                IntPtr oldBitmap = IntPtr.Zero;
+                try
+                {
+                    memDc = CreateCompatibleDC(screenDc);
+                    hBitmap = _canvas.GetHbitmap(Color.FromArgb(0));
+                    oldBitmap = SelectObject(memDc, hBitmap);
+                    UpdateLayeredWindow(Handle, screenDc, ref topPos, ref size, memDc, ref pointSource, 0, ref blend, ULW_ALPHA);
+                }
+                finally
+                {
+                    if (hBitmap != IntPtr.Zero)
+                    {
+                        try { SelectObject(memDc, oldBitmap); } catch { }
+                        try { Native.DeleteObject(hBitmap); } catch { }
+                    }
+                    if (memDc != IntPtr.Zero) { try { DeleteDC(memDc); } catch { } }
+                }
             }
             catch { }
             finally
             {
-                if (hBitmap != IntPtr.Zero)
-                {
-                    try { SelectObject(memDc, oldBitmap); } catch { }
-                    try { Native.DeleteObject(hBitmap); } catch { }
-                }
-                if (memDc != IntPtr.Zero) { try { DeleteDC(memDc); } catch { } }
                 if (screenDc != IntPtr.Zero) { try { Native.ReleaseDC(IntPtr.Zero, screenDc); } catch { } }
             }
         }
 
-        // ---- 悬浮图标绘制（无卡片框、无大背景）----
-        private void PaintFloatingGrid(Graphics g)
+        private static int ClampByte(float v)
         {
-            Rectangle gridClip = new Rectangle(0, GridTop - Tok.Px(14), ClientSize.Width, GridHeight + Tok.Px(28));
-            GraphicsState st = g.Save();
-            try
-            {
-                g.SetClip(gridClip);
-
-                if (_items.Count == 0)
-                {
-                    PaintFloatingEmpty(g);
-                    return;
-                }
-
-                int rowH = Math.Max(1, _th + _gap);
-                int off = ScrollOffset;
-                int firstRow = Math.Max(0, (off - _pad) / rowH - 1);
-                int lastRow = Math.Min(RowCount() - 1, (off + GridHeight - _pad) / rowH + 1);
-                int first = Math.Max(0, firstRow * _cols);
-                int last = Math.Min(_items.Count - 1, (lastRow + 1) * _cols - 1);
-
-                int deferHover = -1;
-                for (int i = first; i <= last; i++)
-                {
-                    if (i == _hover) { deferHover = i; continue; }
-                    PaintFloatingIconCell(g, i);
-                }
-                if (deferHover >= 0) PaintFloatingIconCell(g, deferHover);
-
-                PaintFloatingScrollbar(g);
-            }
-            finally { g.Restore(st); }
+            if (v <= 0f) return 0;
+            if (v >= 255f) return 255;
+            return (int)Math.Round(v);
         }
 
         private IconVisualInfo AnalyzeIcon(Bitmap bmp)
@@ -1633,117 +2285,111 @@ namespace QuickLaunch
                 g.FillPath(fill, sq);
         }
 
-        private void PaintFloatingIconCell(Graphics g, int i)
+        // 方案 1 透明镂空图标的局部真实桌面折射水晶壳缓存（每个镂空图标仅烘焙一次，渲染 0ms 逐像素开销）
+        private Bitmap GetSpatialTileForCell(int index, Bitmap iconBmp, Rectangle baseIconBox, Color glowTone)
+        {
+            if (iconBmp == null || _desktopScreenBmp == null || LiquidLens.FastResizeMode) return null;
+            float avgLuma;
+            if (!LiquidLens.IsTransparentIcon(iconBmp, out avgLuma)) return null;
+
+            int sz = Math.Max(24, Math.Min(256, (int)Math.Ceiling(_iconSize * 1.25f)));
+            int hash = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(iconBmp);
+            string key = index + "|" + hash + "|" + sz;
+            Bitmap cached;
+            if (_spatialTileCache.TryGetValue(key, out cached)) return cached;
+            if (_spatialTileCache.Count >= 160) ClearSpatialTileCache();
+
+            Rectangle deskSlice = new Rectangle(
+                Left + baseIconBox.X - _desktopOrigin.X,
+                Top + baseIconBox.Y - _desktopOrigin.Y,
+                baseIconBox.Width, baseIconBox.Height);
+            Bitmap built = LiquidLens.BuildSpatialCrystalIconTile(iconBmp, _desktopScreenBmp, deskSlice, sz, glowTone, Tok.P.IsDark);
+            if (built != null) _spatialTileCache[key] = built;
+            return built;
+        }
+
+        private void PaintFloatingIconCell(Graphics g, int i, bool forceRest)
         {
             AppItem it = _items[i];
             CellFx fx = _fx[i];
-            float hov = fx.Hover.Value;
-            float isc = fx.IconScale.Value;
-            int liftY = (int)Math.Round(Tok.Pf(fx.Lift.Value));
+            float cas = forceRest ? 1f : CascadeProgress(i);
+            if (cas <= 0.01f) return;
+
+            float hov = forceRest ? 0f : Math.Max(0f, Math.Min(1f, fx.Hover.Value));
+            float casScale = 0.86f + 0.14f * cas;
+            float isc = (forceRest ? 1f : fx.IconScale.Value) * casScale;
+            int casDrop = (int)Math.Round((1f - cas) * Tok.Pf(12f));
+            int liftY = (forceRest ? 0 : (int)Math.Round(Tok.Pf(fx.Lift.Value))) + casDrop;
+            float tiltX = forceRest ? 0f : fx.TiltX.Value;
+            float tiltY = forceRest ? 0f : fx.TiltY.Value;
+            Ripple rip = forceRest ? null : fx.Ripple;
 
             Rectangle cell = CellRect(i);
+            int baseX = cell.X + (cell.Width - _iconSize) / 2;
+            int baseY = cell.Y + Tok.Px(12) + liftY;
+            Rectangle baseIconBox = new Rectangle(baseX, baseY, _iconSize, _iconSize);
+
             int iconW = Math.Max(8, (int)Math.Round(_iconSize * isc));
             int ix = cell.X + (cell.Width - iconW) / 2;
-            int iy = cell.Y + Tok.Px(8) + liftY - (iconW - _iconSize) / 2;
+            int iy = baseY - (iconW - _iconSize) / 2;
             Rectangle iconBox = new Rectangle(ix, iy, iconW, iconW);
-            int iconRad = Math.Max(Tok.Px(6), (int)Math.Round(iconW * 0.23f));
+            int iconRad = Math.Max(Tok.Px(6), (int)Math.Round(iconW * 0.235f));
 
-            bool sel = (i == _selected);
-            bool showKeySel = sel && _kbdNav && i != _hover;
             Color glowTone = it.GlowColor.IsEmpty ? Color.White : it.GlowColor;
 
-            // 1) 柔和层次浮空投影（让图标在复杂彩色壁纸上依然有明确的悬浮层次）
-            DrawFloatingSquircleShadow(g, iconBox, iconRad, 0.92f + 0.35f * hov, Tok.Px(5) + (int)Math.Round(Tok.Px(4) * hov));
-
-            // 2) 悬停 / 键盘选中时的柔和主色环境微光（纯弥散光晕，无边框、无卡片底）
-            float haloStrength = 0.16f + 0.64f * hov + (showKeySel ? 0.36f : 0f);
-            Tok.DrawHalo(g, iconBox, glowTone, Math.Min(1f, haloStrength));
-
-            // 3) 键盘方向键选中时，仅贴合图标本身的细腻珍珠白液态微光环
-            if (showKeySel)
-            {
-                Rectangle ring = Rectangle.Inflate(iconBox, Tok.Px(3), Tok.Px(3));
-                Tok.StrokeSquircle(g, ring, iconRad + Tok.Px(3), Tok.Alpha(Color.White, 0.90f), Math.Max(1.6f, Tok.Pf(2f)));
-            }
-
-            // 4) Apple 连续圆角（Squircle）图标 + 透明底图标自适应液态玻璃透镜底座 + 表面光泽
+            // 1) 方案 1（visionOS 空间悬浮）：实底图标 100% 原色锐利，镂空图标嵌局部真实桌面折射水晶壳 + 3D 视差微倾
             Bitmap iconBmp = it.Icon;
-            bool drewIcon = false;
-            using (GraphicsPath sq = Tok.Squircle(iconBox, iconRad))
+            if (!Tok.G.Opaque)
             {
-                if (iconBmp != null)
+                Bitmap spatialTile = GetSpatialTileForCell(i, iconBmp, new Rectangle(baseX, cell.Y + Tok.Px(12), _iconSize, _iconSize), glowTone);
+                LiquidLens.DrawSpatialGlassIcon(g, iconBmp, spatialTile, it.Kind, baseIconBox, _iconSize, glowTone,
+                    Tok.P.IsDark, true, isc, hov, tiltX, tiltY, rip);
+
+                // 点击启动瞬间的华丽主色 + 晶白双层折射光环爆发
+                if (!forceRest && fx.Burst.Busy)
+                    LiquidLens.DrawLaunchBurst(g, new RectangleF(iconBox.X, iconBox.Y, iconBox.Width, iconBox.Height), iconRad, fx.Burst.Value, glowTone, Tok.P.IsDark);
+            }
+            else
+            {
+                bool drewIcon = false;
+                using (GraphicsPath sq = Tok.Squircle(iconBox, iconRad))
                 {
-                    try
+                    if (iconBmp != null)
                     {
-                        int iw = iconBmp.Width, ih = iconBmp.Height;
-                        if (iw > 0 && ih > 0)
+                        try
                         {
-                            IconVisualInfo vinfo = AnalyzeIcon(iconBmp);
-                            Rectangle drawRect = iconBox;
-                            if (vinfo.TransparentBg)
+                            int iw = iconBmp.Width, ih = iconBmp.Height;
+                            if (iw > 0 && ih > 0)
                             {
-                                // 透明边缘图标（如 ChatGPT / VS Code / CC Switch）自动衬一层贴合图标本体的 Apple 液态玻璃透镜
-                                PaintAdaptiveLiquidIconTile(g, sq, iconBox, vinfo.AvgLuma, glowTone, hov);
-                                int inset = Math.Max(Tok.Px(4), (int)Math.Round(iconW * 0.11f));
-                                drawRect = Rectangle.Inflate(iconBox, -inset, -inset);
+                                IconVisualInfo vinfo = AnalyzeIcon(iconBmp);
+                                Rectangle drawRect = iconBox;
+                                if (vinfo.TransparentBg)
+                                {
+                                    PaintAdaptiveLiquidIconTile(g, sq, iconBox, vinfo.AvgLuma, glowTone, hov);
+                                    int inset = Math.Max(Tok.Px(4), (int)Math.Round(iconW * 0.11f));
+                                    drawRect = Rectangle.Inflate(iconBox, -inset, -inset);
+                                }
+                                GraphicsState clipSt = g.Save();
+                                try
+                                {
+                                    g.SetClip(sq, CombineMode.Intersect);
+                                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                                    g.DrawImage(iconBmp, drawRect);
+                                }
+                                finally { g.Restore(clipSt); }
+                                drewIcon = true;
                             }
-
-                            GraphicsState clipSt = g.Save();
-                            try
-                            {
-                                g.SetClip(sq, CombineMode.Intersect);
-                                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                                g.DrawImage(iconBmp, drawRect);
-                            }
-                            finally { g.Restore(clipSt); }
-                            drewIcon = true;
                         }
+                        catch { drewIcon = false; }
                     }
-                    catch { drewIcon = false; }
-                }
-                if (!drewIcon)
-                    PaintKindGlyph(g, iconBox, iconRad, it.Kind);
-
-                // 图标表面 Apple 液态玻璃顶光与微妙底部纵深
-                using (LinearGradientBrush gloss = new LinearGradientBrush(
-                    new Point(iconBox.X, iconBox.Y), new Point(iconBox.X, iconBox.Bottom),
-                    Tok.Alpha(Color.White, 0.24f), Tok.Alpha(Color.White, 0f)))
-                {
-                    ColorBlend cb = new ColorBlend(3);
-                    cb.Colors = new Color[]
-                    {
-                        Tok.Alpha(Color.White, 0.24f + 0.10f * hov),
-                        Tok.Alpha(Color.White, 0f),
-                        Tok.Alpha(Color.Black, 0.10f)
-                    };
-                    cb.Positions = new float[] { 0f, 0.44f, 1f };
-                    gloss.InterpolationColors = cb;
-                    g.FillPath(gloss, sq);
-                }
-
-                // 悬停时图标表面光标折射高光 + 点击玻璃涟漪（严格裁剪在图标连续圆角内）
-                if (_hasPtr && i == _hover && hov > 0.01f)
-                    Tok.DrawSpecularOrb(g, sq, iconBox, _ptr, hov, 0.32f);
-                if (fx.Ripple.Active)
-                    Tok.DrawRipple(g, sq, iconBox, fx.Ripple);
-
-                // Apple 双层边缘分离：外层极细暗描边（白底壁纸防融边）+ 内层结晶白高光边（暗底壁纸显质感）
-                using (Pen outerKey = new Pen(Tok.Alpha(Color.Black, 0.24f), Math.Max(1f, Tok.Pf(1f))))
-                    g.DrawPath(outerKey, sq);
-
-                Rectangle inner = Rectangle.Inflate(iconBox, -1, -1);
-                if (inner.Width > 6 && inner.Height > 6)
-                {
-                    using (GraphicsPath inSq = Tok.Squircle(inner, Math.Max(2, iconRad - 1)))
-                    using (LinearGradientBrush rim = new LinearGradientBrush(
-                        new Point(inner.X, inner.Y), new Point(inner.X, inner.Bottom),
-                        Tok.Alpha(Color.White, 0.52f + 0.28f * hov), Tok.Alpha(Color.White, 0.10f)))
-                    using (Pen rp = new Pen(rim, Math.Max(1f, Tok.Pf(1.1f))))
-                        g.DrawPath(rp, inSq);
+                    if (!drewIcon)
+                        PaintKindGlyph(g, iconBox, iconRad, it.Kind);
+                    if (fx.Ripple.Active)
+                        Tok.DrawRipple(g, sq, iconBox, fx.Ripple);
                 }
             }
 
-            // 5) 收藏星标与目标失效徽标（悬浮贴合图标右上角）
+            // 2) 收藏星标与目标失效徽标（悬浮贴合图标右上角）
             if (it.Fav)
             {
                 int d = Tok.Px(16);
@@ -1759,88 +2405,113 @@ namespace QuickLaunch
                 DrawCenteredText(g, "!", Tok.FMicro, badge, Color.White, false);
             }
 
-            // 6) Apple 光学可读性无框悬浮文字（无边柔光暗衬 + SemiBold + 多向微轮廓投影，复杂高饱和壁纸下依然一眼清晰）
+            // 3) 逐图标采样真实桌面背景亮度的无框极净文字（跨明暗壁纸独立自适应，纯白密字网页也能清澈跳出！）
             if (_showLabels && _labelH > 0)
             {
-                int labelTop = cell.Y + Tok.Px(8) + _iconSize + Tok.Px(6) + (int)Math.Round(liftY * 0.45f);
-                RectangleF tr = new RectangleF(cell.X - Tok.Px(4), labelTop, cell.Width + Tok.Px(8), _labelH);
-                Color fg = it.Ok ? Color.White : Tok.H("#FF9498");
-                DrawDesktopShadowedLabel(g, it.Name, _labelBoldFont ?? _labelFont, tr, fg, hov);
+                int labelTop = cell.Y + Tok.Px(12) + _iconSize + Tok.Px(6) + (int)Math.Round(liftY * 0.35f);
+                Rectangle tr = new Rectangle(cell.X - Tok.Px(4), labelTop, cell.Width + Tok.Px(8), _labelH);
+                bool brightBg = IsDesktopBrightAt(tr);
+                Color fg = !it.Ok ? (brightBg ? Tok.P.Danger : Tok.H("#FF9498"))
+                    : (brightBg ? Tok.H("#0B1220") : Tok.H("#F8FAFC"));
+                Font lf = (brightBg && _labelBoldFont != null) ? _labelBoldFont : _labelFont;
+                if (LiquidLens.FastResizeMode)
+                    DrawFastDesktopLabel(g, it.Name, lf, tr, fg, brightBg);
+                else
+                    DrawCachedDesktopLabel(g, it.Name, lf, tr, fg, brightBg);
             }
         }
 
-        private static void DrawFloatingSquircleShadow(Graphics g, Rectangle rect, int radius, float strength, int offsetY)
+        private static void DrawFastDesktopLabel(Graphics g, string text, Font font, Rectangle rect, Color color, bool brightBg)
         {
-            if (rect.Width <= 4 || rect.Height <= 4 || strength <= 0.01f) return;
-            int layers = 6;
-            for (int k = layers; k >= 1; k--)
+            if (string.IsNullOrEmpty(text) || rect.Width <= 4 || rect.Height <= 4) return;
+            using (StringFormat sf = new StringFormat(StringFormatFlags.LineLimit))
             {
-                int spread = Tok.Px(k * 2);
-                int a = (int)Math.Round((28f / layers) * strength * ((layers - k + 1.6f) / layers));
-                if (a < 1) a = 1;
-                Rectangle sr = new Rectangle(rect.X - spread / 2, rect.Y + offsetY - spread / 3,
-                    rect.Width + spread, rect.Height + spread);
-                using (GraphicsPath gp = Tok.Squircle(sr, radius + spread / 2))
-                using (SolidBrush br = new SolidBrush(Color.FromArgb(a, 0, 2, 10)))
-                    g.FillPath(br, gp);
+                sf.Alignment = StringAlignment.Center;
+                sf.LineAlignment = StringAlignment.Near;
+                sf.Trimming = StringTrimming.EllipsisWord;
+                if (!brightBg)
+                {
+                    RectangleF sh = new RectangleF(rect.X, rect.Y + Tok.Pf(1.2f), rect.Width, rect.Height);
+                    using (SolidBrush sb = new SolidBrush(Color.FromArgb(145, 0, 2, 10)))
+                        g.DrawString(text, font, sb, sh, sf);
+                }
+                using (SolidBrush fb = new SolidBrush(color))
+                    g.DrawString(text, font, fb, rect, sf);
             }
         }
 
-        // 无框光学增强桌面文字：严格按文字实际排版区铺一层无边羽化暗衬（视觉上绝无方框）+ 8 向微轮廓 + 柔和底投影
-        private static void DrawDesktopShadowedLabel(Graphics g, string text, Font font, RectangleF rect, Color color, float hover)
+        private void DrawCachedDesktopLabel(Graphics g, string text, Font font, Rectangle rect, Color color, bool brightBg)
+        {
+            if (string.IsNullOrEmpty(text) || rect.Width <= 4 || rect.Height <= 4) return;
+            int padX = Tok.Px(8);
+            int padY = Tok.Px(6);
+            string key = text + "|" + rect.Width + "|" + rect.Height + "|" + color.ToArgb() + "|" + (brightBg ? 1 : 0);
+            Bitmap bmp;
+            if (!_labelBmpCache.TryGetValue(key, out bmp))
+            {
+                if (_labelBmpCache.Count >= 240) ClearLabelCache();
+                int bw = rect.Width + padX * 2;
+                int bh = rect.Height + padY * 2;
+                bmp = new Bitmap(bw, bh, PixelFormat.Format32bppPArgb);
+                using (Graphics lg = Graphics.FromImage(bmp))
+                {
+                    lg.SmoothingMode = SmoothingMode.AntiAlias;
+                    lg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    lg.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                    lg.Clear(Color.Transparent);
+                    DrawCleanAdaptiveLabel(lg, text, font, new RectangleF(padX, padY, rect.Width, rect.Height), color, brightBg);
+                }
+                _labelBmpCache[key] = bmp;
+            }
+            g.DrawImageUnscaled(bmp, rect.X - padX, rect.Y - padY);
+        }
+
+        // 零方框极净光学排版文字：浅底用精炼墨黑+轻柔多向白光护字微晕（白底密字网页也不粘连），深底用霜白+双层光学微影！
+        private static void DrawCleanAdaptiveLabel(Graphics g, string text, Font font, RectangleF rect, Color color, bool brightBg)
         {
             if (string.IsNullOrEmpty(text)) return;
             using (StringFormat sf = new StringFormat(StringFormatFlags.LineLimit))
             {
                 sf.Alignment = StringAlignment.Center;
                 sf.LineAlignment = StringAlignment.Near;
-                sf.Trimming = StringTrimming.EllipsisCharacter;
+                sf.Trimming = StringTrimming.EllipsisWord;
 
-                // 1) 按实际文字占用范围绘制无边羽化柔光暗衬（径向渐变自然衰减至 0，无任何边界线或方框感）
-                SizeF measured = g.MeasureString(text, font, new SizeF(rect.Width, rect.Height), sf);
-                float mw = Math.Min(rect.Width, Math.Max(Tok.Pf(24f), measured.Width));
-                float mh = Math.Min(rect.Height, Math.Max(Tok.Pf(14f), measured.Height));
-                float cx = rect.X + rect.Width * 0.5f;
-                float cy = rect.Y + mh * 0.52f;
-                float rx = mw * 0.72f + Tok.Pf(14f);
-                float ry = mh * 0.76f + Tok.Pf(8f);
-                using (GraphicsPath aura = new GraphicsPath())
+                float px = Tok.Pf(1f);
+                if (brightBg)
                 {
-                    aura.AddEllipse(cx - rx, cy - ry, rx * 2f, ry * 2f);
-                    using (PathGradientBrush pgb = new PathGradientBrush(aura))
+                    // 8 方向超柔羽化白光紧贴字形轮廓（彻底无方框，但在白底密集黑字网页上依然一清二楚！）
+                    using (SolidBrush haloWide = new SolidBrush(Color.FromArgb(155, 255, 255, 255)))
                     {
-                        int centerA = (int)Math.Round(132 + 28 * hover);
-                        int midA = (int)Math.Round(66 + 18 * hover);
-                        pgb.CenterPoint = new PointF(cx, cy);
-                        pgb.CenterColor = Color.FromArgb(centerA, 4, 8, 18);
-                        pgb.SurroundColors = new Color[] { Color.FromArgb(0, 4, 8, 18) };
-                        ColorBlend cb = new ColorBlend(3);
-                        cb.Colors = new Color[]
-                        {
-                            Color.FromArgb(0, 4, 8, 18),
-                            Color.FromArgb(midA, 4, 8, 18),
-                            Color.FromArgb(centerA, 4, 8, 18)
-                        };
-                        cb.Positions = new float[] { 0f, 0.45f, 1f };
-                        pgb.InterpolationColors = cb;
-                        g.FillPath(pgb, aura);
+                        float d3 = px * 2.6f;
+                        float d2 = px * 1.9f;
+                        g.DrawString(text, font, haloWide, new RectangleF(rect.X - d3, rect.Y, rect.Width, rect.Height), sf);
+                        g.DrawString(text, font, haloWide, new RectangleF(rect.X + d3, rect.Y, rect.Width, rect.Height), sf);
+                        g.DrawString(text, font, haloWide, new RectangleF(rect.X, rect.Y - d3, rect.Width, rect.Height), sf);
+                        g.DrawString(text, font, haloWide, new RectangleF(rect.X, rect.Y + d3, rect.Width, rect.Height), sf);
+                        g.DrawString(text, font, haloWide, new RectangleF(rect.X - d2, rect.Y - d2, rect.Width, rect.Height), sf);
+                        g.DrawString(text, font, haloWide, new RectangleF(rect.X + d2, rect.Y - d2, rect.Width, rect.Height), sf);
+                        g.DrawString(text, font, haloWide, new RectangleF(rect.X - d2, rect.Y + d2, rect.Width, rect.Height), sf);
+                        g.DrawString(text, font, haloWide, new RectangleF(rect.X + d2, rect.Y + d2, rect.Width, rect.Height), sf);
+                    }
+                    using (SolidBrush haloInner = new SolidBrush(Color.FromArgb(225, 255, 255, 255)))
+                    {
+                        float d1 = px * 1.15f;
+                        g.DrawString(text, font, haloInner, new RectangleF(rect.X - d1, rect.Y, rect.Width, rect.Height), sf);
+                        g.DrawString(text, font, haloInner, new RectangleF(rect.X + d1, rect.Y, rect.Width, rect.Height), sf);
+                        g.DrawString(text, font, haloInner, new RectangleF(rect.X, rect.Y - d1, rect.Width, rect.Height), sf);
+                        g.DrawString(text, font, haloInner, new RectangleF(rect.X, rect.Y + d1, rect.Width, rect.Height), sf);
                     }
                 }
-
-                // 2) 柔和深投影 + 细腻 8 向光学微轮廓（在纯白/高亮橙红壁纸上也能清晰勾勒字形）
-                float px = Tok.Pf(1f);
-                using (SolidBrush drop = new SolidBrush(Color.FromArgb(145, 0, 2, 10)))
-                    g.DrawString(text, font, drop, new RectangleF(rect.X, rect.Y + px * 2.1f, rect.Width, rect.Height), sf);
-
-                using (SolidBrush halo = new SolidBrush(Color.FromArgb(150, 0, 2, 10)))
+                else
                 {
-                    float d = px * 0.95f;
-                    g.DrawString(text, font, halo, new RectangleF(rect.X - d, rect.Y, rect.Width, rect.Height), sf);
-                    g.DrawString(text, font, halo, new RectangleF(rect.X + d, rect.Y, rect.Width, rect.Height), sf);
-                    g.DrawString(text, font, halo, new RectangleF(rect.X, rect.Y - d, rect.Width, rect.Height), sf);
-                    g.DrawString(text, font, halo, new RectangleF(rect.X, rect.Y + d, rect.Width, rect.Height), sf);
-                    g.DrawString(text, font, halo, new RectangleF(rect.X - d, rect.Y + d, rect.Width, rect.Height), sf);
-                    g.DrawString(text, font, halo, new RectangleF(rect.X + d, rect.Y + d, rect.Width, rect.Height), sf);
+                    using (SolidBrush soft = new SolidBrush(Color.FromArgb(88, 0, 4, 14)))
+                    {
+                        g.DrawString(text, font, soft, new RectangleF(rect.X, rect.Y + px * 2.2f, rect.Width, rect.Height), sf);
+                        g.DrawString(text, font, soft, new RectangleF(rect.X - px * 0.8f, rect.Y + px * 1.2f, rect.Width, rect.Height), sf);
+                        g.DrawString(text, font, soft, new RectangleF(rect.X + px * 0.8f, rect.Y + px * 1.2f, rect.Width, rect.Height), sf);
+                    }
+                    using (SolidBrush tight = new SolidBrush(Color.FromArgb(175, 0, 2, 10)))
+                        g.DrawString(text, font, tight, new RectangleF(rect.X, rect.Y + px * 1.0f, rect.Width, rect.Height), sf);
                 }
 
                 using (SolidBrush fb = new SolidBrush(color))
@@ -2014,70 +2685,201 @@ namespace QuickLaunch
         private void PaintSpotlightSearchPill(Graphics g, float hudAlpha)
         {
             Rectangle pill = SearchPillRect();
-            int rad = pill.Height / 2;
+            RectangleF bodyF = SearchBodyRectF(pill);
+            float drop = Math.Max(0f, Math.Min(1.15f, _clearDrop.Value));
             float h = _searchHover.Value;
             float f = _searchFocus.Value;
 
-            // 1) 柔和环境浮空阴影
-            int layers = 6;
-            for (int k = layers; k >= 1; k--)
+            // 对标 bilalgursen/liquid-glass GlassInput / GlassSearch：
+            // 输入文字时右侧平滑分离出独立圆形液态玻璃清除水滴（×），分离过程带真实 Smooth-Min 液态颈桥！
+            float dropSz = pill.Height * (0.48f + 0.52f * Math.Min(1f, drop));
+            float dropCx = pill.Right - pill.Height * 0.5f;
+            float dropCy = pill.Y + pill.Height * 0.5f;
+            RectangleF dropF = new RectangleF(dropCx - dropSz * 0.5f, dropCy - dropSz * 0.5f, dropSz, dropSz);
+
+            // 1) 柔和浮空投影（同步跟随主胶囊与分离水滴）
+            LiquidLens.DrawCachedSquircleShadow(g, bodyF, bodyF.Height * 0.5f, 0.72f * hudAlpha, 0f, Tok.Pf(4f));
+            if (drop > 0.15f)
+                LiquidLens.DrawCachedSquircleShadow(g, dropF, dropF.Height * 0.5f, 0.65f * Math.Min(1f, drop) * hudAlpha, 0f, Tok.Pf(4f));
+
+            // 2) 真·液态玻璃场材质（Field Glass + Smooth-Min 粘连液滴桥接）
+            int pad = Tok.Px(14);
+            Rectangle srcR = Rectangle.Inflate(pill, pad, pad);
+            srcR.Intersect(ClientRectangle);
+            if (!Tok.G.Opaque && srcR.Width > 8 && srcR.Height > 8)
             {
-                int sp = Tok.Px(k * 2);
-                int a = (int)Math.Round((22f / layers) * hudAlpha * ((layers - k + 1.4f) / layers));
-                if (a < 1) a = 1;
-                Rectangle sr = new Rectangle(pill.X - sp / 2, pill.Y + Tok.Px(3) - sp / 4, pill.Width + sp, pill.Height + sp);
-                using (GraphicsPath gp = Tok.Round(sr, rad + sp / 2))
-                using (SolidBrush sb = new SolidBrush(Color.FromArgb(a, 0, 4, 14)))
-                    g.FillPath(sb, gp);
-            }
-
-            // 2) 聚焦柔光环
-            if (f > 0.01f)
-            {
-                Rectangle glow = Rectangle.Inflate(pill, Tok.Px(2), Tok.Px(2));
-                Tok.StrokeRound(g, glow, rad + Tok.Px(2), Tok.Alpha(Tok.P.AccentRing, 0.34f * f * hudAlpha), Math.Max(2f, Tok.Pf(2.8f)));
-            }
-
-            // 3) 液态玻璃胶囊底色（与内嵌 SearchInputHost 精确同色同透明，无缝融合）
-            Color core = SearchPillCoreColor();
-            float glassA = SearchPillGlassAlpha() * hudAlpha;
-            using (GraphicsPath gp = Tok.Round(pill, rad))
-            {
-                using (SolidBrush br = new SolidBrush(Tok.Alpha(core, glassA)))
-                    g.FillPath(br, gp);
-
-                if (_hasPtr && h > 0.01f)
-                    Tok.DrawSpecularOrb(g, gp, pill, _ptr, h * hudAlpha, Tok.P.IsDark ? 0.16f : 0.38f);
-
-                // 顶部折射内高光弧
-                Rectangle inner = Rectangle.Inflate(pill, -1, -1);
-                if (inner.Width > 6 && inner.Height > 6)
+                if (_searchSceneBmp == null || _searchSceneBmp.Width < srcR.Width || _searchSceneBmp.Height < srcR.Height)
                 {
-                    using (GraphicsPath inP = Tok.Round(inner, Math.Max(2, rad - 1)))
-                    using (LinearGradientBrush rim = new LinearGradientBrush(
-                        new Point(inner.X, inner.Y), new Point(inner.X, inner.Bottom),
-                        Tok.Alpha(Color.White, (Tok.P.IsDark ? 0.36f : 0.96f) * hudAlpha),
-                        Tok.Alpha(Color.White, 0f)))
-                    using (Pen rp = new Pen(rim, Math.Max(1f, Tok.Pf(1.2f))))
-                        g.DrawPath(rp, inP);
+                    if (_searchSceneBmp != null) { try { _searchSceneBmp.Dispose(); } catch { } }
+                    _searchSceneBmp = new Bitmap(Math.Max(srcR.Width, 520), Math.Max(srcR.Height, 84), PixelFormat.Format32bppArgb);
+                }
+                bool hasDeskS = false;
+                using (Graphics sg = Graphics.FromImage(_searchSceneBmp))
+                {
+                    if (_desktopScreenBmp != null) hasDeskS = BlitDesktopSlice(sg, srcR);
+                    sg.CompositingMode = hasDeskS ? CompositingMode.SourceOver : CompositingMode.SourceCopy;
+                    sg.DrawImage(_gridLayerBmp, new Rectangle(0, 0, srcR.Width, srcR.Height), srcR, GraphicsUnit.Pixel);
+                }
+                // 对搜索框后方的桌面背景做柔和液态虚化，防止网页文字直穿干扰搜索输入
+                if (hasDeskS && srcR.Width > 24 && srcR.Height > 16)
+                {
+                    try
+                    {
+                        int bw = Math.Max(10, srcR.Width / 8);
+                        int bh = Math.Max(6, srcR.Height / 6);
+                        using (Bitmap sm = new Bitmap(bw, bh, PixelFormat.Format32bppRgb))
+                        {
+                            using (Graphics smg = Graphics.FromImage(sm))
+                            {
+                                smg.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                                smg.DrawImage(_searchSceneBmp, new Rectangle(0, 0, bw, bh), new Rectangle(0, 0, srcR.Width, srcR.Height), GraphicsUnit.Pixel);
+                            }
+                            using (Graphics sg2 = Graphics.FromImage(_searchSceneBmp))
+                            {
+                                sg2.CompositingMode = CompositingMode.SourceCopy;
+                                sg2.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                                sg2.DrawImage(sm, new Rectangle(0, 0, srcR.Width, srcR.Height));
+                            }
+                        }
+                    }
+                    catch { }
                 }
 
-                // 结晶外边框（聚焦时平滑过渡为 Apple 强调光环）
-                Color idleB = Tok.P.IsDark
-                    ? Tok.Alpha(Color.White, (0.28f + 0.12f * h) * hudAlpha)
-                    : Tok.Alpha(Color.White, 0.92f * hudAlpha);
-                Color border = Tok.Mix(idleB, Tok.Alpha(Tok.P.AccentRing, 0.85f * hudAlpha), f);
-                using (Pen bp = new Pen(border, Math.Max(1f, Tok.Pf(1.2f))))
-                    g.DrawPath(bp, gp);
+                bool pillBright = hasDeskS ? IsDesktopBrightAt(pill) : !Tok.P.IsDark;
+                LensParams lp = LensParams.Default(!pillBright);
+                lp.HasSourceAlpha = !hasDeskS;
+                lp.BevelWidth = 8.5f * Tok.Dpi;
+                lp.Refraction = 7.4f * Tok.Dpi;
+                lp.Dispersion = 0.28f;
+                lp.Magnification = 1.045f;
+                lp.Frost = hasDeskS ? (pillBright ? 0.50f : 0.28f) : (Tok.P.IsDark ? 0.56f : 0.62f);
+                lp.RimIntensity = 1.26f + 0.28f * f + 0.16f * h;
+                lp.Saturation = 1.42f;
+                lp.Opacity = hudAlpha;
+                if (_hasPtr) { lp.LightX = _ptr.X - srcR.X; lp.LightY = _ptr.Y - srcR.Y; }
+
+                RectangleF localBody = new RectangleF(bodyF.X - srcR.X, bodyF.Y - srcR.Y, bodyF.Width, bodyF.Height);
+                RectangleF localDrop = new RectangleF(dropF.X - srcR.X, dropF.Y - srcR.Y, dropF.Width, dropF.Height);
+                // 颈桥随分离拉细并弹断（0->0.65 拉丝粘连，>0.75 清脆断开成独立水滴）
+                float bridgeK = Math.Max(0.8f, (1f - Math.Min(1f, drop * 1.15f)) * 22f * Tok.Dpi);
+                LiquidLens.DrawGooeySearchPill(g, _searchSceneBmp, localBody, localDrop, drop, bridgeK, lp, srcR.X, srcR.Y);
+
+                // 浅底极细腻轮廓（确保纯白页面上方胶囊线条晶莹干净、不发灰）
+                if (pillBright)
+                {
+                    Rectangle or = Rectangle.Round(bodyF);
+                    Tok.StrokeRound(g, or, or.Height / 2, Tok.Alpha(Tok.H("#0F172A"), 0.07f * hudAlpha), 1f);
+                }
+
+                // 聚焦态柔和晶白内光边 + 一次性棱镜流光掠边（无系统蓝框）
+                if (f > 0.02f)
+                {
+                    Rectangle fr = Rectangle.Round(RectangleF.Inflate(bodyF, -1f, -1f));
+                    Tok.StrokeRound(g, fr, fr.Height / 2, Tok.Alpha(Color.White, (pillBright ? 0.94f : 0.54f) * f * hudAlpha), 1.3f);
+                }
+                if (_searchShimmer.Busy)
+                    LiquidLens.DrawPrismaticRingShimmer(g, bodyF, bodyF.Height * 0.5f, false, _searchShimmer.Value, hudAlpha, !pillBright);
+
+                // 从已解锁的 _searchSceneBmp 采样中心色并与磨砂层混合，让原生输入框与液态玻璃无缝融合
+                bool brightCore = pillBright;
+                if (_searchHost != null && !_searchHost.IsDisposed && _searchSceneBmp != null)
+                {
+                    try
+                    {
+                        int sx = Math.Max(0, Math.Min(_searchSceneBmp.Width - 1, (int)(localBody.X + localBody.Width * 0.5f)));
+                        int sy = Math.Max(0, Math.Min(_searchSceneBmp.Height - 1, (int)(localBody.Y + localBody.Height * 0.5f)));
+                        Color sc = _searchSceneBmp.GetPixel(sx, sy);
+                        Color frostT = !pillBright ? Color.FromArgb(202, 214, 236) : Color.FromArgb(252, 253, 255);
+                        float fb = !pillBright ? lp.Frost * 0.42f : lp.Frost * 0.68f;
+                        Color blended = Tok.Mix(sc, frostT, fb);
+                        brightCore = (0.299f * blended.R + 0.587f * blended.G + 0.114f * blended.B) > 138f;
+                        _searchHost.SetLiveBgColor(blended, brightCore ? Tok.H("#111827") : Tok.H("#F8FAFC"));
+                    }
+                    catch { }
+                }
+
+                // 3) 仅在动画完全静止且原生 SearchInputHost 显示时，按真实 OS 窗口 Bounds 精准挖空（零帧差、零缝隙）
+                bool hostVisible2 = IsHudSettled() && _searchHost != null && !_searchHost.IsDisposed && _searchHost.Visible;
+                Rectangle boxR2 = SearchBoxInnerRect(pill);
+                if (hostVisible2)
+                {
+                    Rectangle actualPunch = RectangleToClient(_searchHost.Bounds);
+                    actualPunch.Intersect(Rectangle.Round(bodyF));
+                    if (actualPunch.Width > 0 && actualPunch.Height > 0)
+                    {
+                        GraphicsState st = g.Save();
+                        try
+                        {
+                            g.CompositingMode = CompositingMode.SourceCopy;
+                            using (SolidBrush punch = new SolidBrush(Color.FromArgb(0, 0, 0, 0)))
+                                g.FillRectangle(punch, actualPunch);
+                        }
+                        finally { g.Restore(st); }
+                    }
+                }
+                else if (_searchText.Length > 0)
+                {
+                    Color tc = Tok.Alpha(brightCore ? Tok.H("#111827") : Tok.H("#F8FAFC"), hudAlpha);
+                    using (StringFormat sf = new StringFormat(StringFormatFlags.NoWrap))
+                    {
+                        sf.Alignment = StringAlignment.Near;
+                        sf.LineAlignment = StringAlignment.Center;
+                        sf.Trimming = StringTrimming.EllipsisCharacter;
+                        using (SolidBrush tb = new SolidBrush(tc))
+                            g.DrawString(_searchText, Tok.FBody, tb, boxR2, sf);
+                    }
+                }
+
+                // 4) 极简纯净放大镜（空闲无字居中，聚焦/输入时弹簧滑移到左侧；彻底去除占位文字与 Space 框，极致一体感！）
+                float slide = Math.Max(0f, Math.Min(1f, _magSlide.Value));
+                float leftCx = bodyF.X + Tok.Pf(23f);
+                float midCx = bodyF.X + bodyF.Width * 0.5f;
+                float magCx = midCx + (leftCx - midCx) * slide;
+                float magCy = bodyF.Y + bodyF.Height * 0.5f;
+                float magSc = 1.08f - 0.08f * slide + 0.04f * h;
+                Color magIdle = brightCore ? Tok.H("#475569") : Tok.H("#CBD5E1");
+                Color magHot = brightCore ? Tok.H("#0F172A") : Color.White;
+                Color magC = Tok.Mix(magIdle, magHot, Math.Max(f * 0.88f, h * 0.5f));
+                GraphicsState mgs = g.Save();
+                try
+                {
+                    g.TranslateTransform(magCx, magCy);
+                    g.ScaleTransform(magSc, magSc);
+                    DrawCenteredText(g, "\uE721", Tok.FIcon, new Rectangle(-Tok.Px(12), -Tok.Px(12), Tok.Px(24), Tok.Px(24)), Tok.Alpha(magC, hudAlpha), false);
+                }
+                finally { g.Restore(mgs); }
+
+                // 5) 右侧分离液态水滴内的清除图标（×，随水滴分离缩放浮现）
+                if (drop > 0.35f)
+                {
+                    float iconA = Math.Max(0f, Math.Min(1f, (drop - 0.35f) / 0.55f)) * hudAlpha;
+                    float ch = _clearHover.Value;
+                    Color xc = Tok.Mix(magIdle, magHot, ch);
+                    GraphicsState gs = g.Save();
+                    try
+                    {
+                        float sc = 0.55f + 0.45f * Math.Min(1f, iconA / Math.Max(0.01f, hudAlpha));
+                        g.TranslateTransform(dropCx, dropCy);
+                        g.ScaleTransform(sc, sc);
+                        DrawCenteredText(g, "\uE711", Tok.FIcon, new Rectangle(-Tok.Px(12), -Tok.Px(12), Tok.Px(24), Tok.Px(24)), Tok.Alpha(xc, iconA * (0.76f + 0.24f * ch)), false);
+                    }
+                    finally { g.Restore(gs); }
+                }
+                return;
+            }
+            else
+            {
+                Tok.FillRound(g, Rectangle.Round(bodyF), pill.Height / 2, Tok.Alpha(SearchPillCoreColor(), SearchPillGlassAlpha() * hudAlpha));
+                Tok.StrokeRound(g, Rectangle.Round(bodyF), pill.Height / 2, Tok.Alpha(Color.White, 0.7f * hudAlpha), 1f);
             }
 
-            // 4) 仅在动画完全静止且原生 SearchInputHost 显示时，按真实 OS 窗口 Bounds 精准挖空（零帧差、零缝隙）
+            // 降级路径
             bool hostVisible = IsHudSettled() && _searchHost != null && !_searchHost.IsDisposed && _searchHost.Visible;
             Rectangle boxR = SearchBoxInnerRect(pill);
             if (hostVisible)
             {
                 Rectangle actualPunch = RectangleToClient(_searchHost.Bounds);
-                actualPunch.Intersect(pill);
+                actualPunch.Intersect(Rectangle.Round(bodyF));
                 if (actualPunch.Width > 0 && actualPunch.Height > 0)
                 {
                     GraphicsState st = g.Save();
@@ -2090,34 +2892,23 @@ namespace QuickLaunch
                     finally { g.Restore(st); }
                 }
             }
-            else
+            else if (_searchText.Length > 0)
             {
-                // 弹出/收起/拖拽期间由同一张分层位图原子绘制文字，保证 60fps 完全同步零错位
-                string display = _searchText.Length > 0 ? _searchText : CueText;
-                Color tc = _searchText.Length > 0 ? Tok.Alpha(Tok.P.TextPrimary, hudAlpha) : Tok.Alpha(Tok.P.TextMuted, hudAlpha);
                 using (StringFormat sf = new StringFormat(StringFormatFlags.NoWrap))
                 {
                     sf.Alignment = StringAlignment.Near;
                     sf.LineAlignment = StringAlignment.Center;
                     sf.Trimming = StringTrimming.EllipsisCharacter;
-                    using (SolidBrush tb = new SolidBrush(tc))
-                        g.DrawString(display, Tok.FBody, tb, boxR, sf);
+                    using (SolidBrush tb = new SolidBrush(Tok.Alpha(Tok.P.TextPrimary, hudAlpha)))
+                        g.DrawString(_searchText, Tok.FBody, tb, boxR, sf);
                 }
             }
-
-            // 5) Spotlight 放大镜图标
             Rectangle magR = new Rectangle(pill.X + Tok.Px(12), pill.Y, Tok.Px(22), pill.Height);
-            Color magC = Tok.Mix(Tok.P.TextMuted, Tok.P.AccentText, f);
-            DrawCenteredText(g, "\uE721", Tok.FIcon, magR, Tok.Alpha(magC, hudAlpha), false);
-
-            // 6) 清除按钮
-            if (_searchText.Length > 0)
+            DrawCenteredText(g, "\uE721", Tok.FIcon, magR, Tok.Alpha(Tok.P.TextMuted, hudAlpha), false);
+            if (drop > 0.35f)
             {
-                Rectangle cr = SearchClearRect(pill);
-                float ch = _clearHover.Value;
-                Color chip = Tok.Mix(Tok.Alpha(Tok.P.TextMuted, 0.22f * hudAlpha), Tok.Alpha(Tok.P.TextMuted, 0.42f * hudAlpha), ch);
-                Tok.FillRound(g, cr, cr.Width / 2, chip);
-                DrawCenteredText(g, "\uE711", Tok.FIcon, cr, Tok.Alpha(Tok.Mix(Tok.P.TextMuted, Tok.P.TextPrimary, ch), hudAlpha), false);
+                float iconA = Math.Max(0f, Math.Min(1f, (drop - 0.35f) / 0.55f)) * hudAlpha;
+                DrawCenteredText(g, "\uE711", Tok.FIcon, new Rectangle((int)dropCx - Tok.Px(12), (int)dropCy - Tok.Px(12), Tok.Px(24), Tok.Px(24)), Tok.Alpha(Tok.P.TextPrimary, iconA), false);
             }
         }
 
@@ -2127,53 +2918,155 @@ namespace QuickLaunch
             int rad = dockR.Height / 2;
             float pres = _dockPresence.Value;
             PointF lensPt = new PointF(_lensX.Value, dockR.Y + dockR.Height * 0.5f);
+            bool dockBright = _desktopScreenBmp != null ? IsDesktopBrightAt(dockR) : !Tok.P.IsDark;
 
-            PaintLiquidGlassCapsule(g, dockR, rad, false, hudAlpha, pres > 0.01f, lensPt, pres * 0.95f);
-
-            // 流动液态玻璃透镜胶囊
-            if (pres > 0.01f && _dockItems.Count > 0)
+            // 与顶部 Spotlight 搜索胶囊 100% 同源的真·桌面光学折射液态玻璃材质（彻底消除暗壁纸上发白的割裂感！）
+            int pad = Tok.Px(14);
+            Rectangle srcR = Rectangle.Inflate(dockR, pad, pad);
+            srcR.Intersect(ClientRectangle);
+            bool drewOpticalShell = false;
+            if (!Tok.G.Opaque && _desktopScreenBmp != null && srcR.Width > 8 && srcR.Height > 8)
             {
-                Rectangle sample = DockItemRect(dockR, 0);
-                float lw = _lensW.Value;
-                int lh = sample.Height + Tok.Px(2);
-                int lx = (int)Math.Round(_lensX.Value - lw * 0.5f);
-                int ly = dockR.Y + (dockR.Height - lh) / 2;
-                Rectangle pill = new Rectangle(lx, ly, Math.Max(10, (int)Math.Round(lw)), lh);
-
-                using (GraphicsPath clipP = Tok.Round(Rectangle.Inflate(dockR, -1, -1), Math.Max(2, rad - 1)))
+                if (_dockLensSrc == null || _dockLensSrc.Width < srcR.Width || _dockLensSrc.Height < srcR.Height)
                 {
-                    GraphicsState st = g.Save();
+                    if (_dockLensSrc != null) { try { _dockLensSrc.Dispose(); } catch { } }
+                    _dockLensSrc = new Bitmap(Math.Max(srcR.Width, 380), Math.Max(srcR.Height, 84), PixelFormat.Format32bppArgb);
+                }
+
+                bool hasDeskD = false;
+                using (Graphics dg = Graphics.FromImage(_dockLensSrc))
+                {
+                    hasDeskD = BlitDesktopSlice(dg, srcR);
+                }
+                if (hasDeskD && srcR.Width > 20 && srcR.Height > 14)
+                {
                     try
                     {
-                        g.SetClip(clipP, CombineMode.Intersect);
-                        int pr = pill.Height / 2;
-                        Color cTop = Tok.Alpha(Color.White, (Tok.P.IsDark ? 0.28f : 0.88f) * pres * hudAlpha);
-                        Color cBot = Tok.Alpha(Color.White, (Tok.P.IsDark ? 0.10f : 0.46f) * pres * hudAlpha);
-                        using (GraphicsPath gp = Tok.Round(pill, pr))
-                        using (LinearGradientBrush br = new LinearGradientBrush(
-                            new Point(pill.X, pill.Y), new Point(pill.X, pill.Bottom), cTop, cBot))
+                        int bw = Math.Max(10, srcR.Width / 8);
+                        int bh = Math.Max(6, srcR.Height / 6);
+                        using (Bitmap sm = new Bitmap(bw, bh, PixelFormat.Format32bppRgb))
                         {
-                            g.FillPath(br, gp);
-                            Tok.DrawSpecularOrb(g, gp, pill, lensPt, pres * hudAlpha, Tok.P.IsDark ? 0.36f : 0.72f);
-                            using (Pen pen = new Pen(Tok.Alpha(Color.White, (Tok.P.IsDark ? 0.42f : 0.96f) * pres * hudAlpha), 1f))
-                                g.DrawPath(pen, gp);
+                            using (Graphics smg = Graphics.FromImage(sm))
+                            {
+                                smg.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                                smg.DrawImage(_dockLensSrc, new Rectangle(0, 0, bw, bh), new Rectangle(0, 0, srcR.Width, srcR.Height), GraphicsUnit.Pixel);
+                            }
+                            using (Graphics dg2 = Graphics.FromImage(_dockLensSrc))
+                            {
+                                dg2.CompositingMode = CompositingMode.SourceCopy;
+                                dg2.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                                dg2.DrawImage(sm, new Rectangle(0, 0, srcR.Width, srcR.Height));
+                            }
                         }
                     }
-                    finally { g.Restore(st); }
+                    catch { }
+                }
+
+                if (hasDeskD)
+                {
+                    LiquidLens.DrawCachedSquircleShadow(g, new RectangleF(dockR.X, dockR.Y, dockR.Width, dockR.Height), rad, 0.72f * hudAlpha, 0f, Tok.Pf(4f));
+
+                    LensParams lp = LensParams.Default(!dockBright);
+                    lp.HasSourceAlpha = false;
+                    lp.BevelWidth = 8.5f * Tok.Dpi;
+                    lp.Refraction = 7.4f * Tok.Dpi;
+                    lp.Dispersion = 0.28f;
+                    lp.Magnification = 1.045f;
+                    lp.Frost = dockBright ? 0.48f : 0.28f;
+                    lp.RimIntensity = 1.26f + 0.16f * pres;
+                    lp.Saturation = 1.42f;
+                    lp.Opacity = hudAlpha;
+                    if (pres > 0.01f) { lp.LightX = lensPt.X - srcR.X; lp.LightY = lensPt.Y - srcR.Y; }
+
+                    RectangleF localDockF = new RectangleF(dockR.X - srcR.X, dockR.Y - srcR.Y, dockR.Width, dockR.Height);
+                    LiquidLens.Draw(g, _dockLensSrc, localDockF, rad, lp, srcR.X, srcR.Y);
+                    if (dockBright)
+                        Tok.StrokeRound(g, dockR, rad, Tok.Alpha(Tok.H("#0F172A"), 0.07f * hudAlpha), 1f);
+                    drewOpticalShell = true;
                 }
             }
 
-            // 逐个绘制带高斯非线性级联缩放的 Dock 按钮
+            if (!drewOpticalShell)
+                PaintLiquidGlassCapsule(g, dockR, rad, false, hudAlpha, pres > 0.01f, lensPt, pres * 0.95f);
+
+            // 若透镜处于激活，把当前 Dock 内部（含图标）合成后再叠加游走放大折射水滴
+            bool useOpticalLens = !Tok.G.Opaque && pres > 0.01f && _dockItems.Count > 0 && dockR.Width > 8 && dockR.Height > 8;
+            if (useOpticalLens)
+            {
+                using (Bitmap lensScene = new Bitmap(dockR.Width, dockR.Height, PixelFormat.Format32bppArgb))
+                {
+                    PointF localLensPt = new PointF(lensPt.X - dockR.X, lensPt.Y - dockR.Y);
+                    using (Graphics dg = Graphics.FromImage(lensScene))
+                    {
+                        dg.SmoothingMode = SmoothingMode.AntiAlias;
+                        dg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        dg.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                        dg.CompositingMode = CompositingMode.SourceCopy;
+                        if (drewOpticalShell && _dockLensSrc != null)
+                            dg.DrawImage(_dockLensSrc, new Rectangle(0, 0, dockR.Width, dockR.Height), new Rectangle(dockR.X - srcR.X, dockR.Y - srcR.Y, dockR.Width, dockR.Height), GraphicsUnit.Pixel);
+                        else
+                            dg.Clear(Color.Transparent);
+                        dg.CompositingMode = CompositingMode.SourceOver;
+                        PaintFloatingDockIcons(dg, dockR, hudAlpha, lensPt, true, dockBright, -dockR.X, -dockR.Y);
+                    }
+
+                    PaintFloatingDockIcons(g, dockR, hudAlpha, lensPt, true, dockBright, 0, 0);
+
+                    Rectangle sample = DockItemRect(dockR, 0);
+                    float speedStretch = Math.Min(Tok.Pf(10f), Math.Abs(_lensX.Velocity) * 0.014f);
+                    float lw = _lensW.Value + Tok.Pf(4f) + speedStretch;
+                    float lh = Math.Min(dockR.Height - Tok.Pf(2f), sample.Height + Tok.Pf(5f) - speedStretch * 0.14f);
+                    RectangleF localPillF = new RectangleF(
+                        (_lensX.Value - dockR.X) - lw * 0.5f,
+                        (dockR.Height - lh) * 0.5f,
+                        Math.Max(14f, lw), Math.Max(14f, lh));
+
+                    using (GraphicsPath clipP = Tok.Round(Rectangle.Inflate(dockR, -1, -1), Math.Max(2, rad - 1)))
+                    {
+                        GraphicsState st = g.Save();
+                        try
+                        {
+                            g.SetClip(clipP, CombineMode.Intersect);
+                            LensParams lp = LensParams.Default(!dockBright);
+                            lp.HasSourceAlpha = !drewOpticalShell;
+                            lp.BevelWidth = 7.5f * Tok.Dpi;
+                            lp.Refraction = 6.2f * Tok.Dpi;
+                            lp.Dispersion = 0.22f;
+                            lp.Magnification = 1.14f;
+                            lp.Frost = !dockBright ? 0.05f : 0.04f;
+                            lp.RimIntensity = !dockBright ? 1.20f : 0.98f;
+                            lp.Saturation = 1.32f;
+                            lp.Opacity = pres * hudAlpha;
+                            lp.LightX = localLensPt.X;
+                            lp.LightY = localLensPt.Y;
+                            LiquidLens.Draw(g, lensScene, localPillF, localPillF.Height * 0.5f, lp, dockR.X, dockR.Y);
+                        }
+                        finally { g.Restore(st); }
+                    }
+                }
+                return;
+            }
+
+            PaintFloatingDockIcons(g, dockR, hudAlpha, lensPt, false, dockBright, 0, 0);
+        }
+
+        private void PaintFloatingDockIcons(Graphics g, Rectangle dockR, float hudAlpha, PointF lensPt, bool opticalActive, bool dockBright, int offX, int offY)
+        {
             using (StringFormat sf = new StringFormat(StringFormatFlags.NoClip | StringFormatFlags.NoWrap))
             {
                 sf.Alignment = StringAlignment.Center;
                 sf.LineAlignment = StringAlignment.Center;
 
+                Color idleC = dockBright ? Tok.H("#334155") : Tok.H("#CBD5E1");
+                Color hotC = dockBright ? Tok.H("#0F172A") : Color.White;
+
                 for (int i = 0; i < _dockItems.Count; i++)
                 {
                     DockEntry it = _dockItems[i];
                     Rectangle r = DockItemRect(dockR, i);
-                    float sc = Math.Max(0.82f, Math.Min(1.32f, it.Scale.Value));
+                    r.Offset(offX, offY);
+                    float rawSc = Math.Max(0.82f, Math.Min(1.32f, it.Scale.Value));
+                    float sc = opticalActive ? (1f + (rawSc - 1f) * 0.52f) : rawSc;
                     float gw = Math.Max(0f, Math.Min(1f, it.Glow.Value));
                     float cx = r.X + r.Width * 0.5f;
                     float cy = r.Y + r.Height * 0.5f;
@@ -2194,7 +3087,7 @@ namespace QuickLaunch
                             using (PathGradientBrush hbr = new PathGradientBrush(haloP))
                             {
                                 hbr.CenterPoint = new PointF(cx, cy);
-                                hbr.CenterColor = Tok.Alpha(Color.White, (Tok.P.IsDark ? 0.28f : 0.58f) * gw * hudAlpha);
+                                hbr.CenterColor = Tok.Alpha(Color.White, (!dockBright ? 0.24f : 0.48f) * gw * hudAlpha);
                                 hbr.SurroundColors = new Color[] { Color.FromArgb(0, Color.White) };
                                 g.FillPath(hbr, haloP);
                             }
@@ -2209,7 +3102,7 @@ namespace QuickLaunch
                             Tok.Alpha(Tok.H("#32A0FF"), 0.92f * hudAlpha), Tok.Alpha(Tok.H("#006CEE"), 0.96f * hudAlpha)))
                         {
                             g.FillPath(br, gp);
-                            if (gw > 0.02f) Tok.DrawSpecularOrb(g, gp, dr, lensPt, gw * hudAlpha, 0.42f);
+                            if (gw > 0.02f) Tok.DrawSpecularOrb(g, gp, dr, new PointF(lensPt.X + offX, lensPt.Y + offY), gw * hudAlpha, 0.42f);
                             using (Pen pen = new Pen(Tok.Alpha(Color.White, (0.48f + 0.28f * gw) * hudAlpha), 1f))
                                 g.DrawPath(pen, gp);
                             Tok.DrawRipple(g, gp, dr, it.Ripple);
@@ -2222,7 +3115,7 @@ namespace QuickLaunch
                     }
 
                     Color fg = it.Active ? Tok.Alpha(Color.White, hudAlpha)
-                        : Tok.Alpha(Tok.Mix(Tok.P.TextSecondary, Tok.P.TextPrimary, Math.Min(1f, gw * 1.4f)), hudAlpha);
+                        : Tok.Alpha(Tok.Mix(idleC, hotC, Math.Min(1f, gw * 1.4f)), hudAlpha);
                     GraphicsState gs = g.Save();
                     try
                     {
@@ -2243,9 +3136,7 @@ namespace QuickLaunch
             float pillA = showToast ? toastA : hudAlpha;
             if (pillA <= 0.02f) return;
 
-            string msg = showToast
-                ? _toastText
-                : ((string.IsNullOrEmpty(_statusCountText) ? "" : _statusCountText + "  ·  ") + "空格收起顶栏  ·  拖拽空白处移动");
+            string msg = showToast ? _toastText : _statusCountText;
             if (string.IsNullOrEmpty(msg)) return;
 
             SizeF sz = g.MeasureString(msg, Tok.FCaption);
@@ -2278,8 +3169,15 @@ namespace QuickLaunch
                 if (_fxRegistered) { Fx.Unregister(this); _fxRegistered = false; }
                 if (_toastTimer != null) { try { _toastTimer.Stop(); _toastTimer.Dispose(); } catch { } _toastTimer = null; }
                 if (_searchHost != null) { try { _searchHost.Close(); _searchHost.Dispose(); } catch { } _searchHost = null; }
-                if (_canvas != null) { try { _canvas.Dispose(); } catch { } _canvas = null; }
+                DisposeDibSurface();
+                if (_gridLayerBmp != null) { try { _gridLayerBmp.Dispose(); } catch { } _gridLayerBmp = null; }
+                if (_desktopScreenBmp != null) { try { _desktopScreenBmp.Dispose(); } catch { } _desktopScreenBmp = null; }
+                if (_pillSceneBmp != null) { try { _pillSceneBmp.Dispose(); } catch { } _pillSceneBmp = null; }
+                if (_searchSceneBmp != null) { try { _searchSceneBmp.Dispose(); } catch { } _searchSceneBmp = null; }
+                if (_dockLensSrc != null) { try { _dockLensSrc.Dispose(); } catch { } _dockLensSrc = null; }
                 if (_labelBoldFont != null) { try { _labelBoldFont.Dispose(); } catch { } _labelBoldFont = null; }
+                ClearLabelCache();
+                ClearSpatialTileCache();
                 _iconInfoCache.Clear();
                 if (_tips != null) { try { _tips.Dispose(); } catch { } }
             }

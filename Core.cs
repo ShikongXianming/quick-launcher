@@ -20,10 +20,19 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Windows.Forms;
+
+[assembly: AssemblyTitle("快捷启动器")]
+[assembly: AssemblyDescription("QuickLauncher 桌面快捷方式液态玻璃启动面板")]
+[assembly: AssemblyProduct("QuickLauncher")]
+[assembly: AssemblyCompany("QuickLauncher")]
+[assembly: AssemblyCopyright("Copyright (C) 2026 QuickLauncher")]
+[assembly: AssemblyVersion("3.0.0.0")]
+[assembly: AssemblyFileVersion("3.0.0.0")]
 
 namespace QuickLaunch
 {

@@ -356,6 +356,7 @@ namespace QuickLaunch
             foreach (Bitmap b in _shadowCache.Values) { try { b.Dispose(); } catch { } }
             _shadowCache.Clear();
             ClearBackdropCache();
+            LiquidLens.ClearIconCache();
         }
 
         // -------------------------------------------------------- 氛围玻璃底图 ---

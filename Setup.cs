@@ -18,6 +18,14 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
+[assembly: AssemblyTitle("快捷启动器 安装程序")]
+[assembly: AssemblyDescription("QuickLauncher 3.0.0 单文件安装与卸载向导")]
+[assembly: AssemblyProduct("QuickLauncher")]
+[assembly: AssemblyCompany("QuickLauncher")]
+[assembly: AssemblyCopyright("Copyright (C) 2026 QuickLauncher")]
+[assembly: AssemblyVersion("3.0.0.0")]
+[assembly: AssemblyFileVersion("3.0.0.0")]
+
 namespace QuickLaunchSetup
 {
     internal static class Native
@@ -302,7 +310,7 @@ namespace QuickLaunchSetup
         public const string UninstallExeName = "卸载快捷启动器.exe";
         public const string ReadmeName = "使用说明.txt";
         public const string RegKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\QuickLauncher";
-        public const string Version = "2.2.0";
+        public const string Version = "3.0.0";
 
         public static string DefaultInstallDir()
         {

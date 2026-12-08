@@ -7,6 +7,8 @@
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace QuickLaunch
@@ -109,7 +111,7 @@ namespace QuickLaunch
         private float _vel;
         private float _k;
         private float _d;
-        private long _lastMs;
+        private double _lastMs;
         private bool _busy;
 
         public Spring(float initial, float stiffness, float damping)
@@ -125,6 +127,8 @@ namespace QuickLaunch
         public float Target { get { return _target; } }
         public float Velocity { get { return _vel; } }
         public bool Busy { get { return _busy; } }
+
+        public void Configure(float stiffness, float damping) { _k = stiffness; _d = damping; }
 
         public void Jump(float v)
         {
@@ -144,7 +148,7 @@ namespace QuickLaunch
                 _vel = 0f;
                 return;
             }
-            if (!_busy) _lastMs = Fx.NowMs;
+            if (!_busy) _lastMs = Fx.NowMsPrecise;
             _busy = true;
             Fx.Request();
         }
@@ -156,7 +160,7 @@ namespace QuickLaunch
             if (isTransform && Fx.ReducedMotion) { Jump(_target + deltaValue); return; }
             _value += deltaValue;
             _vel += addVel;
-            if (!_busy) _lastMs = Fx.NowMs;
+            if (!_busy) _lastMs = Fx.NowMsPrecise;
             _busy = true;
             Fx.Request();
         }
@@ -164,10 +168,11 @@ namespace QuickLaunch
         public bool Step(long now)
         {
             if (!_busy) return false;
-            if (_lastMs == 0) _lastMs = now - 16;
-            float dt = (now - _lastMs) / 1000f;
-            _lastMs = now;
-            if (dt < 0.001f) dt = 0.001f;
+            double nowP = Fx.NowMsPrecise;
+            if (_lastMs <= 0.0) _lastMs = nowP - 8.333;
+            float dt = (float)((nowP - _lastMs) * 0.001);
+            _lastMs = nowP;
+            if (dt < 0.0005f) dt = 0.0005f;
             if (dt > 0.032f) dt = 0.032f;
 
             // 两步半隐式欧拉积分：高刚度下依然绝对稳定
@@ -235,21 +240,70 @@ namespace QuickLaunch
         bool FxStep(long now);
     }
 
-    // ------------------------------------------------------------ 全局 ticker ---
+    // ------------------------------------------------------------ 全局 VSync 帧调度器 ---
+    // 使用独立后台线程同步 DwmFlush（显示器垂直同步 60/120/144Hz）+ PostMessage 高优先级派发：
+    // * 彻底根治 WinForms Timer（最低优先级 WM_TIMER）在移动鼠标时被饿死掉帧到 20fps 的顽疾
+    // * Interlocked 单帧合并保证永不堆积消息；全部动画静止后后台线程立即休眠，0% CPU 占用
     internal static class Fx
     {
         public static bool ReducedMotion = false;
 
-        [System.Runtime.InteropServices.DllImport("winmm.dll")]
+        [DllImport("winmm.dll")]
         private static extern uint timeBeginPeriod(uint period);
-        [System.Runtime.InteropServices.DllImport("winmm.dll")]
+        [DllImport("winmm.dll")]
         private static extern uint timeEndPeriod(uint period);
-        private static bool _periodHeld;
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmFlush();
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
 
+        private const int WM_APP_FRAME = 0x8001;
+
+        private sealed class FrameSink : NativeWindow
+        {
+            public FrameSink()
+            {
+                CreateParams cp = new CreateParams();
+                cp.Caption = "QLFxFrameSink";
+                CreateHandle(cp);
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == WM_APP_FRAME)
+                {
+                    try { OnTick(); }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _lastTickEndTicks, _sw.ElapsedTicks);
+                        Interlocked.Exchange(ref _pending, 0);
+                    }
+                    return;
+                }
+                base.WndProc(ref m);
+            }
+        }
+
+        private static bool _periodHeld;
         private static readonly List<IFxTick> _targets = new List<IFxTick>();
-        private static System.Windows.Forms.Timer _timer;
         private static readonly System.Diagnostics.Stopwatch _sw = System.Diagnostics.Stopwatch.StartNew();
+        private static readonly double _ticksToMs = 1000.0 / System.Diagnostics.Stopwatch.Frequency;
         private static bool _force;
+
+        private static FrameSink _sink;
+        private static IntPtr _sinkHwnd = IntPtr.Zero;
+        private static Thread _pacerThread;
+        private static AutoResetEvent _wakeEvent;
+        private static volatile int _active;
+        private static volatile int _alive;
+        private static int _pending;
+        private static long _lastTickEndTicks;
+        private static System.Windows.Forms.Timer _fallbackTimer;
+
+        public static void FlushDwmOnce()
+        {
+            try { DwmFlush(); } catch { }
+        }
 
         // 诊断用：累计 tick 数 / 帧率测量
         public static int TickCount;
@@ -260,6 +314,7 @@ namespace QuickLaunch
         public static int BeginPeriodRet = -1;
 
         public static long NowMs { get { return _sw.ElapsedMilliseconds; } }
+        public static double NowMsPrecise { get { return _sw.ElapsedTicks * _ticksToMs; } }
 
         public static void Register(IFxTick t)
         {
@@ -271,29 +326,117 @@ namespace QuickLaunch
             _targets.Remove(t);
         }
 
+        private static void EnsurePacer()
+        {
+            if (_sink != null && _sinkHwnd != IntPtr.Zero) return;
+            try
+            {
+                _sink = new FrameSink();
+                _sinkHwnd = _sink.Handle;
+                _wakeEvent = new AutoResetEvent(false);
+                _alive = 1;
+                _pacerThread = new Thread(PacerLoop);
+                _pacerThread.IsBackground = true;
+                _pacerThread.Priority = ThreadPriority.AboveNormal;
+                _pacerThread.Name = "QL-VSyncPacer";
+                _pacerThread.Start();
+            }
+            catch
+            {
+                _sink = null;
+                _sinkHwnd = IntPtr.Zero;
+                if (_fallbackTimer == null)
+                {
+                    _fallbackTimer = new System.Windows.Forms.Timer();
+                    _fallbackTimer.Interval = 8;
+                    _fallbackTimer.Tick += delegate { OnTick(); };
+                }
+            }
+        }
+
+        private static void PacerLoop()
+        {
+            long lastPostTicks = 0;
+            while (_alive == 1)
+            {
+                if (_active == 0)
+                {
+                    AutoResetEvent ev = _wakeEvent;
+                    if (ev != null)
+                    {
+                        try { ev.WaitOne(250); } catch { break; }
+                    }
+                    else Thread.Sleep(16);
+                    continue;
+                }
+
+                long t0 = _sw.ElapsedTicks;
+                bool flushed = false;
+                try { flushed = (DwmFlush() == 0); } catch { flushed = false; }
+                long nowT = _sw.ElapsedTicks;
+                double flushMs = (nowT - t0) * _ticksToMs;
+                if (!flushed || flushMs < 1.5)
+                {
+                    Thread.Sleep(8);
+                    nowT = _sw.ElapsedTicks;
+                }
+
+                // 严格背压保护：若上一帧仍在 UI 线程绘制中，跳过本次 VSync 绝不堆积消息（根治卡死）
+                if (Interlocked.CompareExchange(ref _pending, 0, 0) != 0)
+                    continue;
+
+                // 240Hz 等超高刷屏按整倍 VSync 节拍稳锁 100-120Hz，避免无意义双倍重绘并保证鼠标输入零阻塞
+                double sincePost = lastPostTicks > 0 ? (nowT - lastPostTicks) * _ticksToMs : 100.0;
+                if (sincePost < 6.5)
+                    continue;
+
+                if (_active == 1 && _alive == 1)
+                {
+                    IntPtr h = _sinkHwnd;
+                    if (h != IntPtr.Zero && Interlocked.CompareExchange(ref _pending, 1, 0) == 0)
+                    {
+                        lastPostTicks = nowT;
+                        if (!PostMessage(h, WM_APP_FRAME, IntPtr.Zero, IntPtr.Zero))
+                            Interlocked.Exchange(ref _pending, 0);
+                    }
+                }
+            }
+        }
+
         public static void Request()
         {
-            if (_timer == null)
+            EnsurePacer();
+            if (!_periodHeld)
             {
-                _timer = new System.Windows.Forms.Timer();
-                _timer.Interval = 8;       // 目标 60fps+（动画本身按时间推进，tick 只决定采样密度）
-                _timer.Tick += OnTick;
+                try { BeginPeriodRet = (int)timeBeginPeriod(1); _periodHeld = true; } catch { }
             }
-            if (!_timer.Enabled)
+            if (_sinkHwnd != IntPtr.Zero)
             {
-                // WinForms Timer 走 WM_TIMER，默认时钟精度 15.6ms 时 16ms 会被量化成 ~31ms（只有 33fps）。
-                // 动画期间把时钟精度提到 1ms；空闲停表时恢复，避免白耗电。
-                if (!_periodHeld)
+                if (_active == 0)
                 {
-                    try { BeginPeriodRet = (int)timeBeginPeriod(1); _periodHeld = true; } catch { }
+                    _active = 1;
+                    AutoResetEvent ev = _wakeEvent;
+                    if (ev != null) { try { ev.Set(); } catch { } }
+                    // 仅从休眠唤醒且距上一帧已有余量时才立即抢发首帧，防止高频事件重入堆积
+                    long endT = Interlocked.Read(ref _lastTickEndTicks);
+                    double sinceEnd = endT > 0 ? (_sw.ElapsedTicks - endT) * _ticksToMs : 100.0;
+                    if (sinceEnd >= 5.0 && Interlocked.CompareExchange(ref _pending, 1, 0) == 0)
+                    {
+                        if (!PostMessage(_sinkHwnd, WM_APP_FRAME, IntPtr.Zero, IntPtr.Zero))
+                            Interlocked.Exchange(ref _pending, 0);
+                    }
                 }
-                _timer.Start();
+            }
+            else if (_fallbackTimer != null && !_fallbackTimer.Enabled)
+            {
+                _fallbackTimer.Start();
             }
         }
 
         private static void StopTimer()
         {
-            if (_timer != null) _timer.Stop();
+            _active = 0;
+            if (_fallbackTimer != null) _fallbackTimer.Stop();
             _lastTick = 0;
             if (_periodHeld)
             {
@@ -305,13 +448,28 @@ namespace QuickLaunch
         public static void Shutdown()
         {
             _force = false;
+            _active = 0;
+            _alive = 0;
             StopTimer();
-            if (_timer != null)
+            if (_wakeEvent != null)
             {
-                try { _timer.Dispose(); } catch { }
-                _timer = null;
+                try { _wakeEvent.Set(); } catch { }
+                try { _wakeEvent.Close(); } catch { }
+                _wakeEvent = null;
+            }
+            if (_fallbackTimer != null)
+            {
+                try { _fallbackTimer.Dispose(); } catch { }
+                _fallbackTimer = null;
+            }
+            if (_sink != null)
+            {
+                try { _sink.DestroyHandle(); } catch { }
+                _sink = null;
+                _sinkHwnd = IntPtr.Zero;
             }
             _targets.Clear();
+            LiquidLens.Shutdown();
         }
 
         public static void ForceRun(bool on)
@@ -322,7 +480,7 @@ namespace QuickLaunch
 
         private static long _lastTick;
 
-        private static void OnTick(object sender, EventArgs e)
+        private static void OnTick()
         {
             long now = NowMs;
             FrameMs = _lastTick == 0 ? 16 : (int)Math.Max(1L, Math.Min(1000L, now - _lastTick));

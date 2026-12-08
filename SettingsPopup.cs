@@ -11,6 +11,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Drawing.Text;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -568,7 +569,7 @@ namespace QuickLaunch
             {
                 if (_syncing) return;
                 _cfg.IconSize = _sliderIcon.Value;
-                _main.ApplyIconSizeFromConfig();
+                _main.ApplyIconSizeFromConfigFast();
                 _main.ScheduleSave();
                 Invalidate(new Rectangle(x + w - inPad - Tok.Px(80), c1Y + Tok.Px(10), Tok.Px(80), Tok.Px(24)));
             };
@@ -1415,6 +1416,2137 @@ namespace QuickLaunch
             DisposeLayer();
             if (Region != null) { try { Region old = Region; Region = null; old.Dispose(); } catch { } }
             base.OnFormClosed(e);
+        }
+    }
+
+    // ========================================================================
+    //  GlassSettingsMenu —— 仿 bilalgursen/liquid-glass 向下液态倾泻二级设置菜单
+    //
+    //  对标 GlassDropdownMenu / GlassMenu / GlassMenuSubContent：
+    //  * 一级菜单紧贴设置按钮正下方，以「竖轴领跑、横轴跟随、圆角由水滴收束至 22px」的
+    //    向下倾泻弹簧动效丝滑展开（带顶部微液滴牵引弧）
+    //  * 悬停或点击分类项，在侧边弹出独立悬浮的二级磨砂液态玻璃菜单（自动左右避让屏幕边缘）
+    //  * 二级菜单内嵌弹簧开关、液态折射滑块、单选勾选、精选色板与列数步进器，所调即生效
+    //  * 双层均使用 Per-Pixel Alpha Layered Window + 持久 DIBSection + 真实背景采样磨砂折射，
+    //    60fps+ 零锯齿、零黑边、零焦点蓝框
+    // ========================================================================
+    internal enum GlassMenuItemKind
+    {
+        Header,
+        Separator,
+        SubMenu,
+        Action,
+        Radio,
+        Toggle,
+        Slider,
+        Stepper,
+        Swatches
+    }
+
+    internal sealed class GlassMenuItem
+    {
+        public GlassMenuItemKind Kind;
+        public string Glyph = "";
+        public string Label = "";
+        public string Hint = "";
+        public string SubKey = "";
+        public bool CloseOnClick = true;
+
+        public Func<bool> GetBool;
+        public Action<bool> SetBool;
+
+        public Func<int> GetInt;
+        public Action<int> SetInt;
+        public Func<int, string> FormatInt;
+        public int MinVal;
+        public int MaxVal;
+        public int StepVal = 1;
+
+        public Action OnClick;
+        public Func<List<GlassMenuItem>> BuildSubItems;
+
+        public string[] Swatches;
+        public Func<string> GetActiveSwatch;
+        public Action<string> OnSwatchClick;
+
+        // 布局与实时物理动效状态
+        public Rectangle Rect;
+        public readonly Spring ToggleSpring = new Spring(0f, 440f, 28f);
+        public readonly Spring SliderOpen = new Spring(0f, 420f, 25f);
+        public bool AnimInit;
+        public int HoverSubPart; // Stepper: -1 无 / 1 减 / 2 加；Swatches: 0..N-1
+    }
+
+    internal sealed class GlassMenuSheet : Form, IFxTick
+    {
+        // ---- Win32 Per-Pixel Alpha Layered Window ----
+        [StructLayout(LayoutKind.Sequential)]
+        private struct POINT { public int X, Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SIZE { public int cx, cy; }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        private struct BLENDFUNCTION
+        {
+            public byte BlendOp;
+            public byte BlendFlags;
+            public byte SourceConstantAlpha;
+            public byte AlphaFormat;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct BITMAPINFOHEADER
+        {
+            public int biSize;
+            public int biWidth;
+            public int biHeight;
+            public short biPlanes;
+            public short biBitCount;
+            public int biCompression;
+            public int biSizeImage;
+            public int biXPelsPerMeter;
+            public int biYPelsPerMeter;
+            public int biClrUsed;
+            public int biClrImportant;
+        }
+
+        [DllImport("user32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern bool UpdateLayeredWindow(
+            IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize,
+            IntPtr hdcSrc, ref POINT pptSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
+
+        [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern IntPtr CreateCompatibleDC(IntPtr hDC);
+
+        [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER pbmi, uint iUsage,
+            out IntPtr ppvBits, IntPtr hSection, uint dwOffset);
+
+        [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern bool DeleteDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
+
+        [DllImport("gdi32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern bool DeleteObject(IntPtr hObject);
+
+        private const int WS_EX_LAYERED = 0x00080000;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const int WS_EX_NOACTIVATE = 0x08000000;
+        private const int WM_MOUSEACTIVATE = 0x0021;
+        private const int MA_NOACTIVATE = 3;
+        private const int ULW_ALPHA = 0x00000002;
+        private const byte AC_SRC_OVER = 0x00;
+        private const byte AC_SRC_ALPHA = 0x01;
+
+        private readonly GlassSettingsMenu _ownerMenu;
+        private readonly bool _isSub;
+        private List<GlassMenuItem> _items = new List<GlassMenuItem>();
+
+        // 持久 DIBSection 合成缓冲
+        private IntPtr _dibDc;
+        private IntPtr _dibBmp;
+        private IntPtr _dibOld;
+        private IntPtr _dibBits;
+        private int _dibW, _dibH;
+        private Bitmap _frameBmp;
+
+        // 捕获的真实屏幕模糊背板与静态完整卡片缓存（零逐帧重算磨砂，保证 60fps+）
+        private Bitmap _blurredBg;
+        private Bitmap _settledCardBmp;
+
+        private Rectangle _cardRect;
+        private float _anchorRelX;
+        private bool _subOnLeft;
+        private int _hoverIdx = -1;
+        private int _activeSubIdx = -1;
+        private int _dragSliderIdx = -1;
+        private bool _closing;
+        private bool _fxRegistered;
+        private bool _dirty = true;
+        private float _cardOpacity = 1f;
+
+        // 动画物理：一级菜单向下液态倾泻，二级菜单侧向弹出
+        private readonly Spring _open;
+        private readonly Spring _pillY = new Spring(0f, 540f, 32f);
+        private readonly Spring _pillH = new Spring(38f, 540f, 32f);
+        private readonly Anim _pillAlpha = new Anim(0f);
+        private bool _pillInit;
+
+        // 悬停防误触（移向二级菜单时斜向容错）
+        private System.Windows.Forms.Timer _hoverIntentTimer;
+        private int _pendingSubIdx = -1;
+
+        public GlassMenuSheet(GlassSettingsMenu ownerMenu, bool isSub)
+        {
+            _ownerMenu = ownerMenu;
+            _isSub = isSub;
+            _open = isSub ? new Spring(0f, 480f, 30f) : new Spring(0f, 350f, 25f);
+
+            AutoScaleMode = AutoScaleMode.None;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            TopMost = false;
+            KeyPreview = true;
+        }
+
+        protected override bool ShowWithoutActivation { get { return _isSub; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= WS_EX_LAYERED | WS_EX_TOOLWINDOW;
+                if (_isSub) cp.ExStyle |= WS_EX_NOACTIVATE;
+                return cp;
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (_isSub && m.Msg == WM_MOUSEACTIVATE)
+            {
+                m.Result = (IntPtr)MA_NOACTIVATE;
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        public bool IsClosing { get { return _closing; } }
+        public Rectangle CardScreenRect { get { return new Rectangle(Left + _cardRect.X, Top + _cardRect.Y, _cardRect.Width, _cardRect.Height); } }
+        public int ActiveSubIndex { get { return _activeSubIdx; } set { if (_activeSubIdx != value) { _activeSubIdx = value; _dirty = true; RenderAndPush(); } } }
+        public bool SubOpenedOnLeft { get { return _subOnLeft; } }
+
+        public Rectangle ItemScreenRect(int idx)
+        {
+            if (idx < 0 || idx >= _items.Count) return CardScreenRect;
+            Rectangle r = _items[idx].Rect;
+            return new Rectangle(Left + r.X, Top + r.Y, r.Width, r.Height);
+        }
+
+        public void SetItems(List<GlassMenuItem> items, int cardWidth)
+        {
+            _items = items ?? new List<GlassMenuItem>();
+            _hoverIdx = -1;
+            _dragSliderIdx = -1;
+            _pillInit = false;
+            _pillAlpha.Jump(0f);
+
+            int padL = Tok.Px(22);
+            int padR = Tok.Px(22);
+            int padT = _isSub ? Tok.Px(16) : Tok.Px(14);
+            int padB = Tok.Px(28);
+            int innerPad = Tok.Px(6);
+
+            int y = padT + innerPad;
+            for (int i = 0; i < _items.Count; i++)
+            {
+                GlassMenuItem it = _items[i];
+                int h = MeasureRowHeight(it);
+                it.Rect = new Rectangle(padL + innerPad, y, cardWidth - innerPad * 2, h);
+                y += h;
+                if (it.Kind == GlassMenuItemKind.Toggle && it.GetBool != null)
+                {
+                    it.ToggleSpring.Jump(it.GetBool() ? 1f : 0f);
+                    it.AnimInit = true;
+                }
+                else if (it.Kind == GlassMenuItemKind.Slider)
+                {
+                    it.SliderOpen.Jump(0f);
+                    it.AnimInit = true;
+                }
+            }
+
+            int cardH = (y + innerPad) - padT;
+            _cardRect = new Rectangle(padL, padT, cardWidth, cardH);
+            Size = new Size(padL + cardWidth + padR, padT + cardH + padB);
+            EnsureDibSurface(Width, Height);
+            DisposeCardCache();
+        }
+
+        private static int MeasureRowHeight(GlassMenuItem it)
+        {
+            switch (it.Kind)
+            {
+                case GlassMenuItemKind.Header: return Tok.Px(26);
+                case GlassMenuItemKind.Separator: return Tok.Px(11);
+                case GlassMenuItemKind.Slider: return Tok.Px(56);
+                case GlassMenuItemKind.Swatches: return Tok.Px(42);
+                case GlassMenuItemKind.Stepper: return Tok.Px(40);
+                case GlassMenuItemKind.Toggle: return Tok.Px(38);
+                default: return Tok.Px(38);
+            }
+        }
+
+        public void ShowDownFromAnchor(Form owner, Rectangle screenAnchor, float targetOpacity)
+        {
+            _cardOpacity = Math.Max(0.78f, Math.Min(1f, targetOpacity));
+            Rectangle wa = Screen.FromRectangle(screenAnchor.Width > 0 ? screenAnchor : owner.Bounds).WorkingArea;
+            int sideOffset = Tok.Px(10);
+
+            // 默认右对齐于 ⚙ 按钮右缘（略微向右留 4px 视觉平衡），并确保落在屏幕工作区内
+            int cardRight = screenAnchor.Right + Tok.Px(4);
+            int cardX = cardRight - _cardRect.Width;
+            int cardY = screenAnchor.Bottom + sideOffset;
+
+            if (cardX < wa.Left + Tok.Px(10)) cardX = wa.Left + Tok.Px(10);
+            if (cardX + _cardRect.Width > wa.Right - Tok.Px(10)) cardX = wa.Right - Tok.Px(10) - _cardRect.Width;
+            if (cardY + _cardRect.Height > wa.Bottom - Tok.Px(10))
+                cardY = Math.Max(wa.Top + Tok.Px(10), screenAnchor.Top - sideOffset - _cardRect.Height);
+
+            int winX = cardX - _cardRect.X;
+            int winY = cardY - _cardRect.Y;
+            float anchorCx = (screenAnchor.Left + screenAnchor.Width * 0.5f) - winX;
+            _anchorRelX = Math.Max(_cardRect.Left + Tok.Px(28), Math.Min(_cardRect.Right - Tok.Px(28), anchorCx));
+
+            Location = new Point(winX, winY);
+            CaptureBackdropBehind();
+
+            _closing = false;
+            Owner = owner;
+            _open.Configure(350f, 25f);
+            _open.Jump(Fx.ReducedMotion ? 1f : 0.01f);
+            _open.To(1f, !Fx.ReducedMotion);
+            _dirty = true;
+
+            if (!Visible) Show();
+            Native.SetForegroundWindow(Handle);
+            Activate();
+
+            RenderAndPush();
+            if (!_fxRegistered) { Fx.Register(this); _fxRegistered = true; }
+        }
+
+        public void ShowBesideParentRow(Form owner, Rectangle parentCardScreen, Rectangle rowScreen, float targetOpacity)
+        {
+            _cardOpacity = Math.Max(0.78f, Math.Min(1f, targetOpacity));
+            Rectangle wa = Screen.FromRectangle(parentCardScreen).WorkingArea;
+            int gap = Tok.Px(8);
+            int innerPad = Tok.Px(6);
+
+            bool openRight = (parentCardScreen.Right + gap + _cardRect.Width <= wa.Right - Tok.Px(8));
+            _subOnLeft = !openRight;
+            int cardX = openRight
+                ? parentCardScreen.Right + gap
+                : Math.Max(wa.Left + Tok.Px(8), parentCardScreen.Left - gap - _cardRect.Width);
+
+            // 让二级菜单首行与父级触发行水平齐平（bilalgursen/liquid-glass alignOffset = -6）
+            int cardY = rowScreen.Top - innerPad;
+            if (cardY + _cardRect.Height > wa.Bottom - Tok.Px(10))
+                cardY = wa.Bottom - Tok.Px(10) - _cardRect.Height;
+            if (cardY < wa.Top + Tok.Px(10))
+                cardY = wa.Top + Tok.Px(10);
+
+            Location = new Point(cardX - _cardRect.X, cardY - _cardRect.Y);
+            CaptureBackdropBehind();
+
+            _closing = false;
+            Owner = owner;
+            _open.Configure(480f, 30f);
+            _open.Jump(Fx.ReducedMotion ? 1f : 0.01f);
+            _open.To(1f, !Fx.ReducedMotion);
+            _dirty = true;
+
+            if (!Visible) Show();
+            RenderAndPush();
+            if (!_fxRegistered) { Fx.Register(this); _fxRegistered = true; }
+        }
+
+        public void CloseAnimated()
+        {
+            if (_closing) return;
+            _closing = true;
+            StopHoverIntent();
+            if (Fx.ReducedMotion || !Visible)
+            {
+                try { Owner = null; Hide(); } catch { }
+                return;
+            }
+            _open.Configure(560f, 34f);
+            _open.To(0f, true);
+            _dirty = true;
+            if (!_fxRegistered) { Fx.Register(this); _fxRegistered = true; }
+        }
+
+        public void CloseImmediate()
+        {
+            _closing = true;
+            StopHoverIntent();
+            if (Visible)
+            {
+                try { Owner = null; Hide(); } catch { }
+            }
+        }
+
+        public void RefreshTheme(bool recaptureBackdrop)
+        {
+            DisposeCardCache();
+            if (recaptureBackdrop) CaptureBackdropFallback();
+            _dirty = true;
+            if (Visible && !_closing) RenderAndPush();
+        }
+
+        public void SyncValuesFromConfig()
+        {
+            bool anyAnim = false;
+            for (int i = 0; i < _items.Count; i++)
+            {
+                GlassMenuItem it = _items[i];
+                if (it.Kind == GlassMenuItemKind.Toggle && it.GetBool != null)
+                {
+                    float want = it.GetBool() ? 1f : 0f;
+                    if (!it.AnimInit) { it.ToggleSpring.Jump(want); it.AnimInit = true; }
+                    else if (Math.Abs(it.ToggleSpring.Target - want) > 0.01f) { it.ToggleSpring.To(want, true); anyAnim = true; }
+                }
+            }
+            _dirty = true;
+            if (Visible && !_closing) RenderAndPush();
+            if (anyAnim && !_fxRegistered) { Fx.Register(this); _fxRegistered = true; }
+        }
+
+        // ---- 屏幕真实背景捕获 + 柔和快速液态模糊（仅打开瞬间执行一次，< 2ms） ----
+        private void CaptureBackdropBehind()
+        {
+            DisposeBackdrop();
+            int w = Width, h = Height;
+            if (w <= 2 || h <= 2) return;
+            try
+            {
+                using (Bitmap raw = new Bitmap(w, h, PixelFormat.Format32bppRgb))
+                {
+                    using (Graphics g = Graphics.FromImage(raw))
+                        g.CopyFromScreen(Left, Top, 0, 0, new Size(w, h), CopyPixelOperation.SourceCopy);
+                    _blurredBg = BuildBlurredSurface(raw);
+                    return;
+                }
+            }
+            catch { }
+            CaptureBackdropFallback();
+        }
+
+        private void CaptureBackdropFallback()
+        {
+            DisposeBackdrop();
+            int w = Width, h = Height;
+            if (w <= 2 || h <= 2) return;
+            try
+            {
+                Bitmap bd = Tok.EnsureBackdrop(Math.Max(w, 420), Math.Max(h, 420));
+                if (bd != null)
+                {
+                    using (Bitmap raw = new Bitmap(w, h, PixelFormat.Format32bppRgb))
+                    {
+                        using (Graphics g = Graphics.FromImage(raw))
+                            g.DrawImage(bd, new Rectangle(0, 0, w, h), new Rectangle(0, 0, Math.Min(w, bd.Width), Math.Min(h, bd.Height)), GraphicsUnit.Pixel);
+                        _blurredBg = BuildBlurredSurface(raw);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static Bitmap BuildBlurredSurface(Bitmap src)
+        {
+            int w = src.Width, h = src.Height;
+            int w1 = Math.Max(8, w / 4);
+            int h1 = Math.Max(8, h / 4);
+            int w2 = Math.Max(6, w / 7);
+            int h2 = Math.Max(6, h / 7);
+            Bitmap dst = new Bitmap(w, h, PixelFormat.Format32bppRgb);
+            using (Bitmap b1 = new Bitmap(w1, h1, PixelFormat.Format32bppRgb))
+            using (Bitmap b2 = new Bitmap(w2, h2, PixelFormat.Format32bppRgb))
+            {
+                using (Graphics g1 = Graphics.FromImage(b1))
+                {
+                    g1.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                    g1.DrawImage(src, new Rectangle(0, 0, w1, h1));
+                }
+                using (Graphics g2 = Graphics.FromImage(b2))
+                {
+                    g2.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g2.DrawImage(b1, new Rectangle(0, 0, w2, h2));
+                }
+                using (Graphics g3 = Graphics.FromImage(dst))
+                {
+                    g3.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    g3.DrawImage(b2, new Rectangle(0, 0, w, h));
+                }
+            }
+            return dst;
+        }
+
+        // ---- 离屏预览导出接口（用于离线高保真截图校验） ----
+        public Bitmap RenderOfflineSnapshot(Bitmap backdropScene)
+        {
+            if (backdropScene != null)
+            {
+                DisposeBackdrop();
+                _blurredBg = BuildBlurredSurface(backdropScene);
+            }
+            else if (_blurredBg == null)
+            {
+                CaptureBackdropFallback();
+            }
+            _open.Jump(1f);
+            _closing = false;
+            DisposeCardCache();
+            Bitmap bmp = new Bitmap(Math.Max(1, Width), Math.Max(1, Height), PixelFormat.Format32bppPArgb);
+            using (Graphics g = Graphics.FromImage(bmp))
+                PaintSheet(g);
+            return bmp;
+        }
+
+        // ---- 物理动画步进（60fps+） ----
+        public bool FxStep(long now)
+        {
+            if (!Visible && !_closing) return false;
+            bool changed = false;
+            if (_open.Step(now))
+            {
+                changed = true;
+                if (_closing && _open.Value <= 0.02f)
+                {
+                    try { Owner = null; Hide(); } catch { }
+                    return false;
+                }
+            }
+            if (_pillY.Step(now)) changed = true;
+            if (_pillH.Step(now)) changed = true;
+            if (_pillAlpha.Step(now)) changed = true;
+            for (int i = 0; i < _items.Count; i++)
+            {
+                GlassMenuItem it = _items[i];
+                if (it.Kind == GlassMenuItemKind.Toggle && it.ToggleSpring.Step(now)) changed = true;
+                if (it.Kind == GlassMenuItemKind.Slider && it.SliderOpen.Step(now)) changed = true;
+            }
+            if (changed || _dirty)
+            {
+                _dirty = false;
+                RenderAndPush();
+            }
+            return changed;
+        }
+
+        // ---- 渲染与推送 ----
+        private void EnsureDibSurface(int w, int h)
+        {
+            if (w <= 0 || h <= 0) return;
+            if (_dibDc != IntPtr.Zero && _dibW == w && _dibH == h) return;
+            DisposeDibSurface();
+
+            _dibDc = CreateCompatibleDC(IntPtr.Zero);
+            BITMAPINFOHEADER bmi = new BITMAPINFOHEADER();
+            bmi.biSize = Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+            bmi.biWidth = w;
+            bmi.biHeight = -h; // top-down
+            bmi.biPlanes = 1;
+            bmi.biBitCount = 32;
+            bmi.biCompression = 0; // BI_RGB
+
+            _dibBmp = CreateDIBSection(_dibDc, ref bmi, 0, out _dibBits, IntPtr.Zero, 0);
+            if (_dibBmp == IntPtr.Zero || _dibBits == IntPtr.Zero)
+            {
+                DisposeDibSurface();
+                return;
+            }
+            _dibOld = SelectObject(_dibDc, _dibBmp);
+            _dibW = w;
+            _dibH = h;
+            _frameBmp = new Bitmap(w, h, w * 4, PixelFormat.Format32bppPArgb, _dibBits);
+        }
+
+        private void RenderAndPush()
+        {
+            if (IsDisposed || !IsHandleCreated || !Visible) return;
+            int w = Width, h = Height;
+            if (w <= 0 || h <= 0) return;
+            EnsureDibSurface(w, h);
+            if (_frameBmp == null || _dibDc == IntPtr.Zero) return;
+
+            using (Graphics g = Graphics.FromImage(_frameBmp))
+                PaintSheet(g);
+
+            byte masterAlpha = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(255f * _cardOpacity)));
+            POINT ptDst = new POINT { X = Left, Y = Top };
+            SIZE sz = new SIZE { cx = w, cy = h };
+            POINT ptSrc = new POINT { X = 0, Y = 0 };
+            BLENDFUNCTION blend = new BLENDFUNCTION
+            {
+                BlendOp = AC_SRC_OVER,
+                BlendFlags = 0,
+                SourceConstantAlpha = masterAlpha,
+                AlphaFormat = AC_SRC_ALPHA
+            };
+            UpdateLayeredWindow(Handle, IntPtr.Zero, ref ptDst, ref sz, _dibDc, ref ptSrc, 0, ref blend, ULW_ALPHA);
+        }
+
+        private void PaintSheet(Graphics g)
+        {
+            g.Clear(Color.Transparent);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+
+            float pRaw = Math.Max(0f, Math.Min(1.05f, _open.Value));
+            float p = Math.Min(1f, pRaw);
+            if (p <= 0.005f) return;
+
+            bool dark = Tok.P.IsDark;
+            float baseRad = Tok.Pf(22f);
+
+            // 1) 计算当前帧玻璃容器几何（一级菜单向下液态倾泻；二级菜单侧向弹出）
+            RectangleF curCard;
+            float curRad;
+            float sheetAlpha;
+
+            if (!_isSub)
+            {
+                // 向下倾泻：纵轴 1-(1-p)^1.65 领跑，横轴 0.24+0.76*p^1.32 随后舒展，圆角从水滴态收束至 22px
+                float hFrac = 1f - (float)Math.Pow(1f - p, 1.65);
+                float wFrac = 0.24f + 0.76f * (float)Math.Pow(p, 1.32);
+                if (pRaw > 1f)
+                {
+                    float over = pRaw - 1f;
+                    hFrac += over * 0.45f;
+                    wFrac += over * 0.28f;
+                }
+                float cw = Math.Max(Tok.Pf(44f), _cardRect.Width * wFrac);
+                float ch = Math.Max(Tok.Pf(32f), _cardRect.Height * hFrac);
+
+                float tCenter = 1f - (float)Math.Pow(1f - p, 2.0);
+                float targetCx = _cardRect.Left + _cardRect.Width * 0.5f;
+                float cx = _anchorRelX + (targetCx - _anchorRelX) * tCenter;
+                float left = cx - cw * 0.5f;
+                float minL = _cardRect.Left - Tok.Pf(3f);
+                float maxL = _cardRect.Right + Tok.Pf(3f) - cw;
+                if (maxL >= minL)
+                {
+                    if (left < minL) left = minL;
+                    if (left > maxL) left = maxL;
+                }
+                float top = _cardRect.Top - Tok.Pf(8f) * (1f - p);
+                curCard = new RectangleF(left, top, cw, ch);
+
+                float pillRad = Math.Min(cw, ch) * 0.44f;
+                curRad = baseRad + (pillRad - baseRad) * (float)Math.Pow(1f - p, 1.75);
+                sheetAlpha = Math.Min(1f, p / 0.22f);
+
+                // 倾泻初段（p < 0.42）顶部柔光水滴颈桥，呼应设置按钮向下的液态流出感
+                if (p > 0.04f && p < 0.44f)
+                {
+                    float neckA = (1f - Math.Abs(p - 0.18f) / 0.26f);
+                    if (neckA > 0f)
+                    {
+                        float nw = Tok.Pf(20f) * (0.65f + 0.45f * neckA);
+                        float nh = Tok.Pf(14f) * neckA;
+                        RectangleF neckR = new RectangleF(_anchorRelX - nw * 0.5f, Math.Max(2f, top - nh * 0.65f), nw, nh + Tok.Pf(4f));
+                        using (GraphicsPath np = new GraphicsPath())
+                        {
+                            np.AddEllipse(neckR);
+                            using (SolidBrush nb = new SolidBrush(Tok.Alpha(dark ? Color.FromArgb(200, 222, 255) : Color.White, (dark ? 0.22f : 0.65f) * neckA)))
+                                g.FillPath(nb, np);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                // 二级菜单：从父级边缘侧向弹出（scale 0.93 -> 1.0 + 轻微平移）
+                float sc = 0.93f + 0.07f * pRaw;
+                float cw = _cardRect.Width * sc;
+                float ch = _cardRect.Height * sc;
+                float slideX = (_subOnLeft ? Tok.Pf(10f) : -Tok.Pf(10f)) * (1f - p);
+                float left = _subOnLeft
+                    ? (_cardRect.Right - cw) + slideX
+                    : _cardRect.Left + slideX;
+                float top = _cardRect.Top + (_cardRect.Height - ch) * 0.15f;
+                curCard = new RectangleF(left, top, cw, ch);
+                curRad = baseRad;
+                sheetAlpha = Math.Min(1f, p / 0.28f);
+            }
+
+            // 2) 绘制磨砂液态玻璃主卡片（静止态直接复用缓存位图，< 0.15ms；动效态实时绘制）
+            bool settled = (pRaw >= 0.996f && pRaw <= 1.004f && !_closing);
+            if (settled)
+            {
+                if (_settledCardBmp == null) _settledCardBmp = BuildSettledCardBitmap();
+                if (_settledCardBmp != null) g.DrawImageUnscaled(_settledCardBmp, 0, 0);
+            }
+            else
+            {
+                PaintGlassCardSurface(g, curCard, curRad, sheetAlpha, dark);
+            }
+
+            // 3) 裁剪到卡片圆角内部绘制菜单项、滑动高亮胶囊与内嵌液态玻璃控件
+            float contentAlpha = Math.Max(0f, Math.Min(1f, (p - 0.16f) / 0.45f));
+            if (contentAlpha <= 0.01f) return;
+
+            GraphicsState st = g.Save();
+            using (GraphicsPath clipPath = Tok.Squircle(Rectangle.Round(curCard), Math.Max(4, (int)Math.Round(curRad))))
+                g.SetClip(clipPath, CombineMode.Intersect);
+
+            // 3a) 父级已展开子菜单的行保持静谧高亮底色（对标 bilalgursen/liquid-glass）
+            if (!_isSub && _activeSubIdx >= 0 && _activeSubIdx < _items.Count && _activeSubIdx != _hoverIdx)
+            {
+                Rectangle ar = _items[_activeSubIdx].Rect;
+                PaintHighlightPill(g, new RectangleF(ar.X, ar.Y, ar.Width, ar.Height), contentAlpha * 0.72f, true, dark);
+            }
+
+            // 3b) 弹簧滑动同心圆角（16px）悬停胶囊
+            if (_pillAlpha.Value > 0.01f && _hoverIdx >= 0 && _hoverIdx < _items.Count)
+            {
+                GlassMenuItem hi = _items[_hoverIdx];
+                if (IsHighlightable(hi))
+                {
+                    RectangleF pillR = new RectangleF(hi.Rect.X, _pillY.Value, hi.Rect.Width, _pillH.Value);
+                    PaintHighlightPill(g, pillR, _pillAlpha.Value * contentAlpha, false, dark);
+                }
+            }
+
+            // 3c) 逐行渲染（带轻微级联淡入与下移）
+            for (int i = 0; i < _items.Count; i++)
+            {
+                GlassMenuItem it = _items[i];
+                float rowP = settled ? 1f : Clamp01((p - 0.14f - i * 0.028f) / 0.42f);
+                if (rowP <= 0.01f) continue;
+                float easeP = 1f - (1f - rowP) * (1f - rowP) * (1f - rowP);
+                float dy = settled ? 0f : (1f - easeP) * Tok.Pf(6f);
+                PaintMenuItem(g, it, i, easeP, dy, dark);
+            }
+
+            g.Restore(st);
+        }
+
+        private Bitmap BuildSettledCardBitmap()
+        {
+            Bitmap bmp = new Bitmap(Math.Max(1, Width), Math.Max(1, Height), PixelFormat.Format32bppPArgb);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.Transparent);
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                PaintGlassCardSurface(g, new RectangleF(_cardRect.X, _cardRect.Y, _cardRect.Width, _cardRect.Height), Tok.Pf(22f), 1f, Tok.P.IsDark);
+            }
+            return bmp;
+        }
+
+        private void PaintGlassCardSurface(Graphics g, RectangleF cardF, float rad, float alpha, bool dark)
+        {
+            if (cardF.Width < 8f || cardF.Height < 8f || alpha <= 0.01f) return;
+            Rectangle cr = Rectangle.Round(cardF);
+            int radI = Math.Max(4, (int)Math.Round(rad));
+
+            // 1) 多层柔和环境漂浮阴影（对标 0 20px 48px rgba(0,0,0,0.12 / 0.36)）
+            float shBase = (dark ? 0.36f : 0.14f) * alpha;
+            for (int layer = 4; layer >= 1; layer--)
+            {
+                int exp = Tok.Px(layer * 4);
+                int offY = Tok.Px(layer * 2 + 2);
+                Rectangle sr = new Rectangle(cr.X - exp / 2, cr.Y - exp / 4 + offY, cr.Width + exp, cr.Height + exp / 2);
+                int sRad = Math.Min(Math.Min(sr.Width, sr.Height) / 2, radI + exp / 2);
+                float la = shBase * (0.14f + 0.10f * (5 - layer));
+                using (GraphicsPath sp = Tok.Squircle(sr, sRad))
+                using (SolidBrush sb = new SolidBrush(Tok.Alpha(Color.Black, la)))
+                    g.FillPath(sb, sp);
+            }
+            // 贴地接触影（0 4px 12px）
+            Rectangle contactR = new Rectangle(cr.X, cr.Y + Tok.Px(3), cr.Width, cr.Height);
+            using (GraphicsPath cp = Tok.Squircle(contactR, radI))
+            using (SolidBrush cb = new SolidBrush(Tok.Alpha(Color.Black, (dark ? 0.24f : 0.08f) * alpha)))
+                g.FillPath(cb, cp);
+
+            // 2) 真实光学磨砂折射玻璃体（LiquidLens SURFACE_CARD）
+            if (_blurredBg != null && !Tok.G.Opaque && cardF.Width >= 28f && cardF.Height >= 28f)
+            {
+                LensParams lp = LensParams.Default(dark);
+                lp.BevelWidth = Tok.Pf(10.5f);
+                lp.Refraction = (dark ? 6.8f : 6.2f) * Tok.Dpi;
+                lp.Dispersion = dark ? 0.16f : 0.14f;
+                lp.Magnification = 1.016f;
+                lp.Frost = dark ? 0.60f : 0.64f;
+                lp.Saturation = dark ? 1.38f : 1.44f;
+                lp.RimIntensity = dark ? 1.04f : 0.96f;
+                lp.Opacity = alpha;
+                lp.WhiteFrost = false;
+                LiquidLens.Draw(g, _blurredBg, cardF, rad, lp);
+
+                // 轻柔玻璃半透明面纱（确保文字在极高对比桌面下也始终清晰锐利）
+                using (GraphicsPath gp = Tok.Squircle(cr, radI))
+                using (LinearGradientBrush veil = new LinearGradientBrush(
+                    new Point(cr.X, cr.Y), new Point(cr.X, cr.Bottom),
+                    Tok.Alpha(dark ? Tok.H("#1B2130") : Color.White, (dark ? 0.68f : 0.60f) * alpha),
+                    Tok.Alpha(dark ? Tok.H("#111622") : Tok.H("#F4F7FC"), (dark ? 0.78f : 0.48f) * alpha)))
+                {
+                    g.FillPath(veil, gp);
+                }
+            }
+            else
+            {
+                using (GraphicsPath gp = Tok.Squircle(cr, radI))
+                using (SolidBrush fb = new SolidBrush(Tok.Alpha(dark ? Tok.H("#1B202C") : Tok.H("#FAFBFD"), 0.94f * alpha)))
+                    g.FillPath(fb, gp);
+            }
+
+            // 3) 顶部柔光镜面穹顶 + 双菲涅耳高光边
+            using (GraphicsPath gp = Tok.Squircle(cr, radI))
+            {
+                Rectangle topGlint = new Rectangle(cr.X + 1, cr.Y + 1, Math.Max(4, cr.Width - 2), Math.Max(14, cr.Height / 4));
+                GraphicsState st = g.Save();
+                g.SetClip(gp, CombineMode.Intersect);
+                using (LinearGradientBrush sheen = new LinearGradientBrush(
+                    new Point(topGlint.X, topGlint.Y), new Point(topGlint.X, topGlint.Bottom),
+                    Tok.Alpha(Color.White, (dark ? 0.14f : 0.48f) * alpha),
+                    Tok.Alpha(Color.White, 0f)))
+                {
+                    g.FillRectangle(sheen, topGlint);
+                }
+                g.Restore(st);
+
+                // 内侧高光边（左上亮 → 右下微回光）
+                Rectangle innerR = new Rectangle(cr.X + 1, cr.Y + 1, Math.Max(4, cr.Width - 3), Math.Max(4, cr.Height - 3));
+                using (GraphicsPath ip = Tok.Squircle(innerR, Math.Max(3, radI - 1)))
+                using (LinearGradientBrush rimBr = new LinearGradientBrush(
+                    new Point(innerR.X, innerR.Y), new Point(innerR.Right, innerR.Bottom),
+                    Tok.Alpha(Color.White, (dark ? 0.36f : 0.92f) * alpha),
+                    Tok.Alpha(Color.White, (dark ? 0.12f : 0.35f) * alpha)))
+                using (Pen rimPen = new Pen(rimBr, 1f))
+                    g.DrawPath(rimPen, ip);
+
+                // 外侧精细发丝轮廓
+                Color outerC = dark ? Tok.Alpha(Color.White, 0.24f * alpha) : Tok.Alpha(Tok.H("#0F172A"), 0.10f * alpha);
+                using (Pen outPen = new Pen(outerC, 1f))
+                    g.DrawPath(outPen, gp);
+            }
+        }
+
+        private static void PaintHighlightPill(Graphics g, RectangleF r, float alpha, bool subtle, bool dark)
+        {
+            if (alpha <= 0.01f || r.Width < 8f || r.Height < 8f) return;
+            Rectangle rr = Rectangle.Round(r);
+            int rad = Math.Min(Tok.Px(16), rr.Height / 2);
+
+            Color fillTop = dark
+                ? Tok.Alpha(Color.White, (subtle ? 0.09f : 0.15f) * alpha)
+                : Tok.Alpha(Tok.H("#0F172A"), (subtle ? 0.045f : 0.072f) * alpha);
+            Color fillBot = dark
+                ? Tok.Alpha(Color.White, (subtle ? 0.05f : 0.09f) * alpha)
+                : Tok.Alpha(Tok.H("#0F172A"), (subtle ? 0.030f : 0.052f) * alpha);
+
+            using (GraphicsPath gp = Tok.Squircle(rr, rad))
+            {
+                using (LinearGradientBrush br = new LinearGradientBrush(
+                    new Point(rr.X, rr.Y), new Point(rr.X, rr.Bottom), fillTop, fillBot))
+                    g.FillPath(br, gp);
+
+                Color edgeC = dark
+                    ? Tok.Alpha(Color.White, (subtle ? 0.12f : 0.22f) * alpha)
+                    : Tok.Alpha(Color.White, (subtle ? 0.45f : 0.78f) * alpha);
+                using (Pen pen = new Pen(edgeC, 1f))
+                    g.DrawPath(pen, gp);
+            }
+        }
+
+        private void PaintMenuItem(Graphics g, GlassMenuItem it, int idx, float alpha, float dy, bool dark)
+        {
+            RectangleF r = new RectangleF(it.Rect.X, it.Rect.Y + dy, it.Rect.Width, it.Rect.Height);
+            int a255 = Math.Max(0, Math.Min(255, (int)Math.Round(255f * alpha)));
+
+            if (it.Kind == GlassMenuItemKind.Separator)
+            {
+                float sy = r.Y + r.Height * 0.5f;
+                float inset = Tok.Pf(14f);
+                Color sepC = dark ? Color.FromArgb((int)(34 * alpha), 255, 255, 255) : Color.FromArgb((int)(24 * alpha), 15, 23, 42);
+                using (Pen p = new Pen(sepC, 1f))
+                    g.DrawLine(p, r.X + inset, sy, r.Right - inset, sy);
+                return;
+            }
+
+            if (it.Kind == GlassMenuItemKind.Header)
+            {
+                Color hdrC = dark
+                    ? Color.FromArgb((int)(205 * alpha), 186, 196, 214)
+                    : Color.FromArgb((int)(210 * alpha), Tok.P.TextMuted);
+                using (StringFormat sf = MakeSf(StringAlignment.Near))
+                using (SolidBrush br = new SolidBrush(hdrC))
+                    g.DrawString(it.Label, Tok.FMicro, br, new RectangleF(r.X + Tok.Pf(14f), r.Y + Tok.Pf(2f), r.Width - Tok.Pf(24f), r.Height - Tok.Pf(2f)), sf);
+                return;
+            }
+
+            if (it.Kind == GlassMenuItemKind.Swatches)
+            {
+                PaintSwatchRow(g, it, r, alpha, dark);
+                return;
+            }
+
+            if (it.Kind == GlassMenuItemKind.Slider)
+            {
+                PaintSliderRow(g, it, idx, r, alpha, dark);
+                return;
+            }
+
+            if (it.Kind == GlassMenuItemKind.Stepper)
+            {
+                PaintStepperRow(g, it, r, alpha, dark);
+                return;
+            }
+
+            bool isActiveSub = (!_isSub && idx == _activeSubIdx);
+            Color fg = Color.FromArgb(a255, Tok.P.TextPrimary);
+            Color mutedFg = Color.FromArgb((int)(210 * alpha), Tok.P.TextMuted);
+            Color accentFg = Color.FromArgb(a255, Tok.P.AccentRing);
+
+            // 左侧图标 / 单选勾选
+            float textLeft = r.X + Tok.Pf(14f);
+            if (it.Kind == GlassMenuItemKind.Radio)
+            {
+                bool sel = it.GetBool != null && it.GetBool();
+                RectangleF chkR = new RectangleF(r.X + Tok.Pf(11f), r.Y, Tok.Pf(20f), r.Height);
+                if (sel)
+                {
+                    using (StringFormat sfC = MakeSf(StringAlignment.Center))
+                    using (SolidBrush br = new SolidBrush(accentFg))
+                        g.DrawString("\uE73E", Tok.FIcon, br, chkR, sfC);
+                }
+                textLeft = r.X + Tok.Pf(35f);
+            }
+            else if (it.Glyph.Length > 0)
+            {
+                RectangleF icoR = new RectangleF(r.X + Tok.Pf(12f), r.Y, Tok.Pf(20f), r.Height);
+                using (StringFormat sfC = MakeSf(StringAlignment.Center))
+                using (SolidBrush br = new SolidBrush(isActiveSub ? accentFg : Color.FromArgb((int)(225 * alpha), Tok.P.TextPrimary)))
+                    g.DrawString(it.Glyph, Tok.FIcon, br, icoR, sfC);
+                textLeft = r.X + Tok.Pf(38f);
+            }
+
+            // 右侧饰件（子菜单箭头 / 液态开关 / 快捷键或状态文案）
+            float rightReserve = Tok.Pf(14f);
+            if (it.Kind == GlassMenuItemKind.SubMenu)
+            {
+                rightReserve = Tok.Pf(30f);
+                // 矢量圆头右箭头（替代字体字形，跨字号 100% 锐利且绝不缺字错码）
+                float chX = r.Right - Tok.Pf(18f);
+                float chY = r.Y + r.Height * 0.5f;
+                float chS = Tok.Pf(3.6f);
+                using (Pen chPen = new Pen(isActiveSub ? accentFg : mutedFg, Math.Max(1.3f, Tok.Pf(1.5f))))
+                {
+                    chPen.StartCap = LineCap.Round;
+                    chPen.EndCap = LineCap.Round;
+                    chPen.LineJoin = LineJoin.Round;
+                    g.DrawLines(chPen, new PointF[]
+                    {
+                        new PointF(chX - chS * 0.55f, chY - chS),
+                        new PointF(chX + chS * 0.55f, chY),
+                        new PointF(chX - chS * 0.55f, chY + chS)
+                    });
+                }
+                if (it.Hint.Length > 0)
+                {
+                    float hintW = Tok.Pf(64f);
+                    rightReserve += hintW;
+                    RectangleF hintR = new RectangleF(r.Right - Tok.Pf(28f) - hintW, r.Y, hintW, r.Height);
+                    using (StringFormat sfR = MakeSf(StringAlignment.Far))
+                    using (SolidBrush br = new SolidBrush(mutedFg))
+                        g.DrawString(it.Hint, Tok.FCaption, br, hintR, sfR);
+                }
+            }
+            else if (it.Kind == GlassMenuItemKind.Toggle)
+            {
+                float swW = Tok.Pf(36f);
+                float swH = Tok.Pf(20f);
+                rightReserve = swW + Tok.Pf(18f);
+                RectangleF swR = new RectangleF(r.Right - Tok.Pf(14f) - swW, r.Y + (r.Height - swH) * 0.5f, swW, swH);
+                PaintMiniGlassSwitch(g, swR, it.ToggleSpring.Value, alpha, dark);
+            }
+            else if (it.Hint.Length > 0)
+            {
+                float hintW = Tok.Pf(58f);
+                rightReserve = hintW + Tok.Pf(16f);
+                RectangleF hintR = new RectangleF(r.Right - Tok.Pf(14f) - hintW, r.Y, hintW, r.Height);
+                using (StringFormat sfR = MakeSf(StringAlignment.Far))
+                using (SolidBrush br = new SolidBrush(mutedFg))
+                    g.DrawString(it.Hint, Tok.FMicro, br, hintR, sfR);
+            }
+
+            // 主标题
+            RectangleF txtR = new RectangleF(textLeft, r.Y, Math.Max(12f, r.Right - rightReserve - textLeft), r.Height);
+            Font fnt = (it.Kind == GlassMenuItemKind.Radio && it.GetBool != null && it.GetBool()) || isActiveSub
+                ? Tok.FBodyStrong : Tok.FBody;
+            using (StringFormat sfL = MakeSf(StringAlignment.Near))
+            using (SolidBrush br = new SolidBrush(fg))
+                g.DrawString(it.Label, fnt, br, txtR, sfL);
+        }
+
+        private static void PaintMiniGlassSwitch(Graphics g, RectangleF r, float pos, float alpha, bool dark)
+        {
+            float p = Clamp01(pos);
+            Rectangle tr = Rectangle.Round(r);
+            int rad = Math.Max(2, tr.Height / 2);
+
+            Color offC = dark ? Tok.Alpha(Color.White, 0.20f * alpha) : Tok.Alpha(Tok.H("#0F172A"), 0.16f * alpha);
+            Color onC = Tok.Alpha(Tok.H("#34C759"), 0.94f * alpha);
+            Color trackC = Tok.Mix(offC, onC, p);
+            Tok.FillRound(g, tr, rad, trackC);
+
+            Color rimC = dark ? Tok.Alpha(Color.White, 0.22f * alpha) : Tok.Alpha(Color.White, (0.55f + 0.25f * p) * alpha);
+            Tok.StrokeRound(g, tr, rad, rimC, 1f);
+
+            // 珠光水滴滑块
+            float pad = Tok.Pf(2f);
+            float d = Math.Max(6f, r.Height - pad * 2f);
+            float stretch = (float)Math.Sin(p * Math.PI) * Tok.Pf(3.2f);
+            float kw = d + stretch;
+            float minX = r.X + pad;
+            float maxX = r.Right - pad - kw;
+            float kx = minX + (maxX - minX) * p;
+            RectangleF kr = new RectangleF(kx, r.Y + pad, kw, d);
+
+            // 柔影
+            RectangleF kSh = new RectangleF(kr.X, kr.Y + Tok.Pf(1.2f), kr.Width, kr.Height);
+            using (GraphicsPath sp = Tok.Round(Rectangle.Round(kSh), Math.Max(2, (int)(d * 0.5f))))
+            using (SolidBrush sb = new SolidBrush(Tok.Alpha(Color.Black, (dark ? 0.32f : 0.22f) * alpha)))
+                g.FillPath(sb, sp);
+
+            using (GraphicsPath kp = Tok.Round(Rectangle.Round(kr), Math.Max(2, (int)(d * 0.5f))))
+            using (LinearGradientBrush kb = new LinearGradientBrush(
+                new PointF(kr.X, kr.Y), new PointF(kr.X, kr.Bottom),
+                Tok.Alpha(Color.White, alpha),
+                Tok.Alpha(Tok.H("#EAF0F8"), alpha)))
+            {
+                g.FillPath(kb, kp);
+                using (Pen kpPen = new Pen(Tok.Alpha(Color.White, 0.95f * alpha), 1f))
+                    g.DrawPath(kpPen, kp);
+            }
+        }
+
+        private void PaintSliderRow(Graphics g, GlassMenuItem it, int idx, RectangleF r, float alpha, bool dark)
+        {
+            int curVal = it.GetInt != null ? it.GetInt() : it.MinVal;
+            string valStr = it.FormatInt != null ? it.FormatInt(curVal) : curVal.ToString();
+            float t = (it.MaxVal > it.MinVal) ? Clamp01((curVal - it.MinVal) / (float)(it.MaxVal - it.MinVal)) : 0f;
+            float op = Clamp01(it.SliderOpen.Value);
+
+            // 上半：标题 + 数值徽标
+            float padX = Tok.Pf(14f);
+            RectangleF topL = new RectangleF(r.X + padX, r.Y + Tok.Pf(5f), r.Width - padX * 2f - Tok.Pf(54f), Tok.Pf(20f));
+            RectangleF topR = new RectangleF(r.Right - padX - Tok.Pf(54f), r.Y + Tok.Pf(5f), Tok.Pf(54f), Tok.Pf(20f));
+            using (StringFormat sfL = MakeSf(StringAlignment.Near))
+            using (SolidBrush br = new SolidBrush(Color.FromArgb((int)(255 * alpha), Tok.P.TextPrimary)))
+                g.DrawString(it.Label, Tok.FBody, br, topL, sfL);
+
+            using (StringFormat sfR = MakeSf(StringAlignment.Far))
+            using (SolidBrush br = new SolidBrush(Color.FromArgb((int)(230 * alpha), _dragSliderIdx == idx ? Tok.P.AccentRing : Tok.P.TextMuted)))
+                g.DrawString(valStr, Tok.FCaption, br, topR, sfR);
+
+            // 下半：液态玻璃滑轨 + 晶莹水滴滑块
+            RectangleF trF = SliderTrackRect(it);
+            trF.Y += (r.Y - it.Rect.Y);
+            Rectangle tr = Rectangle.Round(trF);
+            int trRad = Math.Max(2, tr.Height / 2);
+
+            Color trackEmpty = dark ? Tok.Alpha(Color.White, 0.16f * alpha) : Tok.Alpha(Tok.H("#0F172A"), 0.12f * alpha);
+            Tok.FillRound(g, tr, trRad, trackEmpty);
+
+            int fillW = Math.Max(tr.Height, (int)Math.Round(tr.Width * t));
+            if (t > 0.005f)
+            {
+                Rectangle fillR = new Rectangle(tr.X, tr.Y, Math.Min(tr.Width, fillW), tr.Height);
+                using (GraphicsPath fp = Tok.Round(fillR, trRad))
+                using (LinearGradientBrush fb = new LinearGradientBrush(
+                    new Point(fillR.X, fillR.Y), new Point(fillR.Right + 1, fillR.Y),
+                    Tok.Alpha(Tok.H("#32A0FF"), 0.92f * alpha),
+                    Tok.Alpha(Tok.H("#0074F0"), 0.96f * alpha)))
+                    g.FillPath(fb, fp);
+            }
+            Tok.StrokeRound(g, tr, trRad, dark ? Tok.Alpha(Color.White, 0.14f * alpha) : Tok.Alpha(Color.White, 0.65f * alpha), 1f);
+
+            // 液态玻璃水滴 Thumb（拖动时膨大并呈晶莹透亮水滴态）
+            float thumbW = Tok.Pf(24f + 6f * op);
+            float thumbH = Tok.Pf(15f + 3.5f * op);
+            float cx = trF.X + trF.Width * t;
+            RectangleF thF = new RectangleF(cx - thumbW * 0.5f, trF.Y + trF.Height * 0.5f - thumbH * 0.5f, thumbW, thumbH);
+            Rectangle thR = Rectangle.Round(thF);
+            int thRad = Math.Max(3, thR.Height / 2);
+
+            // 悬空阴影
+            Rectangle thSh = new Rectangle(thR.X, thR.Y + Tok.Px(2), thR.Width, thR.Height);
+            Tok.FillRound(g, thSh, thRad, Tok.Alpha(Color.Black, (dark ? 0.34f : 0.20f) * alpha));
+
+            using (GraphicsPath tp = Tok.Round(thR, thRad))
+            {
+                float fillOpacity = (0.94f - 0.52f * op) * alpha;
+                using (LinearGradientBrush tb = new LinearGradientBrush(
+                    new Point(thR.X, thR.Y), new Point(thR.X, thR.Bottom),
+                    Tok.Alpha(Color.White, Math.Min(1f, fillOpacity + 0.08f)),
+                    Tok.Alpha(dark ? Tok.H("#DCE8F8") : Tok.H("#EEF4FC"), fillOpacity)))
+                    g.FillPath(tb, tp);
+
+                // 拖动时亮起棱镜菲涅耳晶透边
+                if (op > 0.05f)
+                {
+                    using (Pen prism = new Pen(Tok.Alpha(Tok.H("#66C2FF"), 0.42f * op * alpha), 1.5f))
+                        g.DrawPath(prism, tp);
+                }
+                using (Pen rim = new Pen(Tok.Alpha(Color.White, (0.96f) * alpha), 1.15f))
+                    g.DrawPath(rim, tp);
+            }
+        }
+
+        private void PaintStepperRow(Graphics g, GlassMenuItem it, RectangleF r, float alpha, bool dark)
+        {
+            int curVal = it.GetInt != null ? it.GetInt() : it.MinVal;
+            float padX = Tok.Pf(14f);
+
+            float pillW = Tok.Pf(92f);
+            float pillH = Tok.Pf(26f);
+            RectangleF pillF = new RectangleF(r.Right - padX - pillW, r.Y + (r.Height - pillH) * 0.5f, pillW, pillH);
+
+            RectangleF lblR = new RectangleF(r.X + padX, r.Y, Math.Max(12f, pillF.X - r.X - padX - Tok.Pf(8f)), r.Height);
+            using (StringFormat sfL = MakeSf(StringAlignment.Near))
+            using (SolidBrush br = new SolidBrush(Color.FromArgb((int)(255 * alpha), Tok.P.TextPrimary)))
+                g.DrawString(it.Label, Tok.FBody, br, lblR, sfL);
+
+            Rectangle pr = Rectangle.Round(pillF);
+            int pRad = pr.Height / 2;
+            Tok.FillRound(g, pr, pRad, dark ? Tok.Alpha(Color.White, 0.10f * alpha) : Tok.Alpha(Tok.H("#0F172A"), 0.06f * alpha));
+            Tok.StrokeRound(g, pr, pRad, dark ? Tok.Alpha(Color.White, 0.20f * alpha) : Tok.Alpha(Color.White, 0.72f * alpha), 1f);
+
+            float btnW = pillW / 3f;
+            RectangleF minusR = new RectangleF(pillF.X, pillF.Y, btnW, pillF.Height);
+            RectangleF valR = new RectangleF(pillF.X + btnW, pillF.Y, btnW, pillF.Height);
+            RectangleF plusR = new RectangleF(pillF.X + btnW * 2f, pillF.Y, btnW, pillF.Height);
+
+            if (it.HoverSubPart == 1)
+                Tok.FillRound(g, Rectangle.Round(minusR), pRad, dark ? Tok.Alpha(Color.White, 0.16f * alpha) : Tok.Alpha(Tok.H("#0F172A"), 0.08f * alpha));
+            else if (it.HoverSubPart == 2)
+                Tok.FillRound(g, Rectangle.Round(plusR), pRad, dark ? Tok.Alpha(Color.White, 0.16f * alpha) : Tok.Alpha(Tok.H("#0F172A"), 0.08f * alpha));
+
+            using (StringFormat sfC = MakeSf(StringAlignment.Center))
+            {
+                using (SolidBrush b1 = new SolidBrush(Color.FromArgb((int)((curVal > it.MinVal ? 245 : 95) * alpha), Tok.P.TextPrimary)))
+                    g.DrawString("−", Tok.FBodyStrong, b1, minusR, sfC);
+                using (SolidBrush b2 = new SolidBrush(Color.FromArgb((int)(255 * alpha), Tok.P.TextPrimary)))
+                    g.DrawString(curVal.ToString(), Tok.FBodyStrong, b2, valR, sfC);
+                using (SolidBrush b3 = new SolidBrush(Color.FromArgb((int)((curVal < it.MaxVal ? 245 : 95) * alpha), Tok.P.TextPrimary)))
+                    g.DrawString("+", Tok.FBodyStrong, b3, plusR, sfC);
+            }
+        }
+
+        private void PaintSwatchRow(Graphics g, GlassMenuItem it, RectangleF r, float alpha, bool dark)
+        {
+            if (it.Swatches == null || it.Swatches.Length == 0) return;
+            string activeHex = it.GetActiveSwatch != null ? (it.GetActiveSwatch() ?? "") : "";
+            int n = it.Swatches.Length;
+            float padX = Tok.Pf(14f);
+            float availW = r.Width - padX * 2f;
+            float cellW = availW / n;
+            float dotD = Math.Min(Tok.Pf(22f), cellW - Tok.Pf(5f));
+
+            for (int i = 0; i < n; i++)
+            {
+                float cx = r.X + padX + cellW * (i + 0.5f);
+                float cy = r.Y + r.Height * 0.5f;
+                bool active = string.Equals(it.Swatches[i], activeHex, StringComparison.OrdinalIgnoreCase);
+                bool hot = (it.HoverSubPart == i);
+                float d = dotD + (hot ? Tok.Pf(2.5f) : 0f);
+                RectangleF dr = new RectangleF(cx - d * 0.5f, cy - d * 0.5f, d, d);
+                Color col = Tok.ParseHexColor(it.Swatches[i], Tok.H("#1E3A5F"));
+
+                // 柔影
+                using (SolidBrush sh = new SolidBrush(Tok.Alpha(Color.Black, (dark ? 0.35f : 0.16f) * alpha)))
+                    g.FillEllipse(sh, dr.X, dr.Y + Tok.Pf(1.5f), dr.Width, dr.Height);
+
+                // 色珠本体
+                using (SolidBrush br = new SolidBrush(Tok.Alpha(col, alpha)))
+                    g.FillEllipse(br, dr);
+
+                // 玻璃球面高光弧
+                RectangleF glint = new RectangleF(dr.X + dr.Width * 0.16f, dr.Y + dr.Height * 0.10f, dr.Width * 0.68f, dr.Height * 0.42f);
+                using (LinearGradientBrush gb = new LinearGradientBrush(
+                    new PointF(glint.X, glint.Y), new PointF(glint.X, glint.Bottom),
+                    Tok.Alpha(Color.White, 0.52f * alpha), Tok.Alpha(Color.White, 0f)))
+                    g.FillEllipse(gb, glint);
+
+                // 外圈描边与选中光环
+                using (Pen border = new Pen(Tok.Alpha(Color.White, (dark ? 0.38f : 0.80f) * alpha), 1f))
+                    g.DrawEllipse(border, dr);
+
+                if (active)
+                {
+                    RectangleF ringR = RectangleF.Inflate(dr, Tok.Pf(3f), Tok.Pf(3f));
+                    using (Pen ap = new Pen(Tok.Alpha(Tok.P.AccentRing, 0.95f * alpha), Tok.Pf(1.8f)))
+                        g.DrawEllipse(ap, ringR);
+                }
+            }
+        }
+
+        private RectangleF SliderTrackRect(GlassMenuItem it)
+        {
+            float padX = Tok.Pf(18f);
+            float trH = Tok.Pf(6f);
+            return new RectangleF(it.Rect.X + padX, it.Rect.Bottom - Tok.Pf(16f), Math.Max(20f, it.Rect.Width - padX * 2f), trH);
+        }
+
+        private static bool IsHighlightable(GlassMenuItem it)
+        {
+            return it.Kind == GlassMenuItemKind.SubMenu
+                || it.Kind == GlassMenuItemKind.Action
+                || it.Kind == GlassMenuItemKind.Radio
+                || it.Kind == GlassMenuItemKind.Toggle;
+        }
+
+        private static StringFormat MakeSf(StringAlignment align)
+        {
+            StringFormat sf = new StringFormat(StringFormatFlags.NoWrap);
+            sf.Alignment = align;
+            sf.LineAlignment = StringAlignment.Center;
+            sf.Trimming = StringTrimming.EllipsisCharacter;
+            return sf;
+        }
+
+        private static float Clamp01(float v) { return v < 0f ? 0f : (v > 1f ? 1f : v); }
+
+        // ---- 鼠标与键盘交互 ----
+        private int HitRow(Point pt)
+        {
+            for (int i = 0; i < _items.Count; i++)
+            {
+                GlassMenuItem it = _items[i];
+                if (it.Kind == GlassMenuItemKind.Header || it.Kind == GlassMenuItemKind.Separator) continue;
+                if (it.Rect.Contains(pt)) return i;
+            }
+            return -1;
+        }
+
+        private int HitStepperPart(GlassMenuItem it, Point pt)
+        {
+            float padX = Tok.Pf(14f);
+            float pillW = Tok.Pf(92f);
+            float pillH = Tok.Pf(26f);
+            RectangleF pillF = new RectangleF(it.Rect.Right - padX - pillW, it.Rect.Y + (it.Rect.Height - pillH) * 0.5f, pillW, pillH);
+            if (!pillF.Contains(pt)) return 0;
+            float btnW = pillW / 3f;
+            if (pt.X < pillF.X + btnW) return 1;
+            if (pt.X >= pillF.X + btnW * 2f) return 2;
+            return 0;
+        }
+
+        private int HitSwatchIndex(GlassMenuItem it, Point pt)
+        {
+            if (it.Swatches == null || it.Swatches.Length == 0 || !it.Rect.Contains(pt)) return -1;
+            float padX = Tok.Pf(14f);
+            float cellW = (it.Rect.Width - padX * 2f) / it.Swatches.Length;
+            int idx = (int)((pt.X - (it.Rect.X + padX)) / cellW);
+            return (idx >= 0 && idx < it.Swatches.Length) ? idx : -1;
+        }
+
+        private void UpdateSliderFromX(GlassMenuItem it, int mouseX)
+        {
+            RectangleF tr = SliderTrackRect(it);
+            float t = Clamp01((mouseX - tr.X) / Math.Max(1f, tr.Width));
+            int v = it.MinVal + (int)Math.Round(t * (it.MaxVal - it.MinVal));
+            if (v < it.MinVal) v = it.MinVal;
+            if (v > it.MaxVal) v = it.MaxVal;
+            if (it.GetInt == null || it.GetInt() != v)
+            {
+                if (it.SetInt != null) it.SetInt(v);
+                _dirty = true;
+                RenderAndPush();
+            }
+        }
+
+        private void SetHover(int idx)
+        {
+            if (idx != _hoverIdx)
+            {
+                bool wasNone = (_hoverIdx < 0 || !IsHighlightable(_items[_hoverIdx]));
+                _hoverIdx = idx;
+                if (_hoverIdx >= 0 && IsHighlightable(_items[_hoverIdx]))
+                {
+                    Rectangle r = _items[_hoverIdx].Rect;
+                    if (!_pillInit || wasNone)
+                    {
+                        _pillY.Jump(r.Y);
+                        _pillH.Jump(r.Height);
+                        _pillInit = true;
+                    }
+                    else
+                    {
+                        _pillY.To(r.Y, true);
+                        _pillH.To(r.Height, true);
+                    }
+                    _pillAlpha.To(1f, 95, Ease.Pop);
+                }
+                else
+                {
+                    _pillAlpha.To(0f, 120, Ease.Standard);
+                }
+
+                // 一级菜单悬停分类项时：延迟 85ms 展开对应二级菜单（避免斜向移入时闪切）
+                if (!_isSub)
+                {
+                    if (_hoverIdx >= 0 && _items[_hoverIdx].Kind == GlassMenuItemKind.SubMenu)
+                    {
+                        if (_hoverIdx != _activeSubIdx) StartHoverIntent(_hoverIdx);
+                        else StopHoverIntent();
+                    }
+                    else
+                    {
+                        StopHoverIntent();
+                        if (_hoverIdx >= 0 && _items[_hoverIdx].Kind != GlassMenuItemKind.SubMenu && _activeSubIdx >= 0)
+                            _ownerMenu.CloseSubMenu();
+                    }
+                }
+                _dirty = true;
+                RenderAndPush();
+            }
+        }
+
+        private void StartHoverIntent(int idx)
+        {
+            _pendingSubIdx = idx;
+            if (_hoverIntentTimer == null)
+            {
+                _hoverIntentTimer = new System.Windows.Forms.Timer();
+                _hoverIntentTimer.Interval = 85;
+                _hoverIntentTimer.Tick += delegate
+                {
+                    _hoverIntentTimer.Stop();
+                    if (!_closing && Visible && _pendingSubIdx >= 0 && _pendingSubIdx == _hoverIdx)
+                        _ownerMenu.OpenSubMenuFor(_pendingSubIdx);
+                };
+            }
+            _hoverIntentTimer.Stop();
+            _hoverIntentTimer.Start();
+        }
+
+        private void StopHoverIntent()
+        {
+            _pendingSubIdx = -1;
+            if (_hoverIntentTimer != null) _hoverIntentTimer.Stop();
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (_closing) return;
+
+            if (_dragSliderIdx >= 0 && _dragSliderIdx < _items.Count)
+            {
+                UpdateSliderFromX(_items[_dragSliderIdx], e.X);
+                return;
+            }
+
+            int idx = HitRow(e.Location);
+            bool needPaint = false;
+            for (int i = 0; i < _items.Count; i++)
+            {
+                GlassMenuItem it = _items[i];
+                if (it.Kind == GlassMenuItemKind.Stepper)
+                {
+                    int sp = (i == idx) ? HitStepperPart(it, e.Location) : 0;
+                    if (it.HoverSubPart != sp) { it.HoverSubPart = sp; needPaint = true; }
+                }
+                else if (it.Kind == GlassMenuItemKind.Swatches)
+                {
+                    int sw = (i == idx) ? HitSwatchIndex(it, e.Location) : -1;
+                    if (it.HoverSubPart != sw) { it.HoverSubPart = sw; needPaint = true; }
+                }
+            }
+            SetHover(idx);
+            Cursor = (idx >= 0) ? Cursors.Hand : Cursors.Default;
+            if (needPaint) { _dirty = true; RenderAndPush(); }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_dragSliderIdx >= 0) return;
+            StopHoverIntent();
+            for (int i = 0; i < _items.Count; i++) _items[i].HoverSubPart = -1;
+            SetHover(-1);
+            Cursor = Cursors.Default;
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left || _closing) return;
+            int idx = HitRow(e.Location);
+            if (idx < 0) return;
+            GlassMenuItem it = _items[idx];
+
+            if (it.Kind == GlassMenuItemKind.Slider)
+            {
+                _dragSliderIdx = idx;
+                Capture = true;
+                it.SliderOpen.To(1f, true);
+                UpdateSliderFromX(it, e.X);
+                return;
+            }
+
+            if (it.Kind == GlassMenuItemKind.SubMenu)
+            {
+                StopHoverIntent();
+                _ownerMenu.OpenSubMenuFor(idx);
+                return;
+            }
+
+            if (it.Kind == GlassMenuItemKind.Toggle)
+            {
+                bool next = !(it.GetBool != null && it.GetBool());
+                it.ToggleSpring.To(next ? 1f : 0f, true);
+                if (it.SetBool != null) it.SetBool(next);
+                _dirty = true;
+                RenderAndPush();
+                return;
+            }
+
+            if (it.Kind == GlassMenuItemKind.Radio)
+            {
+                if (it.OnClick != null) it.OnClick();
+                _dirty = true;
+                RenderAndPush();
+                return;
+            }
+
+            if (it.Kind == GlassMenuItemKind.Stepper)
+            {
+                int part = HitStepperPart(it, e.Location);
+                if (part == 1 || part == 2)
+                {
+                    int cur = it.GetInt != null ? it.GetInt() : it.MinVal;
+                    int next = part == 1 ? Math.Max(it.MinVal, cur - it.StepVal) : Math.Min(it.MaxVal, cur + it.StepVal);
+                    if (next != cur && it.SetInt != null) it.SetInt(next);
+                    _dirty = true;
+                    RenderAndPush();
+                }
+                return;
+            }
+
+            if (it.Kind == GlassMenuItemKind.Swatches)
+            {
+                int sw = HitSwatchIndex(it, e.Location);
+                if (sw >= 0 && it.Swatches != null && sw < it.Swatches.Length && it.OnSwatchClick != null)
+                {
+                    it.OnSwatchClick(it.Swatches[sw]);
+                    _dirty = true;
+                    RenderAndPush();
+                }
+                return;
+            }
+
+            if (it.Kind == GlassMenuItemKind.Action)
+            {
+                Action act = it.OnClick;
+                if (it.CloseOnClick)
+                    _ownerMenu.CloseAndInvoke(act);
+                else if (act != null)
+                {
+                    act();
+                    _dirty = true;
+                    RenderAndPush();
+                }
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (_dragSliderIdx >= 0 && _dragSliderIdx < _items.Count)
+            {
+                _items[_dragSliderIdx].SliderOpen.To(0f, true);
+                _dragSliderIdx = -1;
+                Capture = false;
+                _dirty = true;
+                RenderAndPush();
+            }
+        }
+
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (_closing) return;
+            if (e.KeyCode == Keys.Escape)
+            {
+                _ownerMenu.CloseAnimated();
+                e.Handled = true;
+            }
+            else if (e.KeyCode == Keys.Down)
+            {
+                MoveKeyboardHover(1);
+                e.Handled = true;
+            }
+            else if (e.KeyCode == Keys.Up)
+            {
+                MoveKeyboardHover(-1);
+                e.Handled = true;
+            }
+            else if (e.KeyCode == Keys.Right && !_isSub && _hoverIdx >= 0 && _items[_hoverIdx].Kind == GlassMenuItemKind.SubMenu)
+            {
+                _ownerMenu.OpenSubMenuFor(_hoverIdx);
+                e.Handled = true;
+            }
+            else if (e.KeyCode == Keys.Left && !_isSub && _activeSubIdx >= 0)
+            {
+                _ownerMenu.CloseSubMenu();
+                e.Handled = true;
+            }
+            else if (e.KeyCode == Keys.Enter && _hoverIdx >= 0 && _hoverIdx < _items.Count)
+            {
+                GlassMenuItem it = _items[_hoverIdx];
+                if (it.Kind == GlassMenuItemKind.SubMenu) _ownerMenu.OpenSubMenuFor(_hoverIdx);
+                else if (it.Kind == GlassMenuItemKind.Action)
+                {
+                    if (it.CloseOnClick) _ownerMenu.CloseAndInvoke(it.OnClick);
+                    else if (it.OnClick != null) it.OnClick();
+                }
+                e.Handled = true;
+            }
+        }
+
+        private void MoveKeyboardHover(int dir)
+        {
+            int n = _items.Count;
+            if (n == 0) return;
+            int cur = _hoverIdx;
+            for (int step = 0; step < n; step++)
+            {
+                cur = (cur + dir + n) % n;
+                if (IsHighlightable(_items[cur])) { SetHover(cur); return; }
+            }
+        }
+
+        protected override void OnDeactivate(EventArgs e)
+        {
+            base.OnDeactivate(e);
+            if (!_closing) _ownerMenu.OnSheetDeactivated();
+        }
+
+        private void DisposeCardCache()
+        {
+            if (_settledCardBmp != null) { try { _settledCardBmp.Dispose(); } catch { } _settledCardBmp = null; }
+        }
+
+        private void DisposeBackdrop()
+        {
+            if (_blurredBg != null) { try { _blurredBg.Dispose(); } catch { } _blurredBg = null; }
+        }
+
+        private void DisposeDibSurface()
+        {
+            if (_frameBmp != null) { try { _frameBmp.Dispose(); } catch { } _frameBmp = null; }
+            if (_dibDc != IntPtr.Zero)
+            {
+                if (_dibOld != IntPtr.Zero) { try { SelectObject(_dibDc, _dibOld); } catch { } _dibOld = IntPtr.Zero; }
+                if (_dibBmp != IntPtr.Zero) { try { DeleteObject(_dibBmp); } catch { } _dibBmp = IntPtr.Zero; }
+                try { DeleteDC(_dibDc); } catch { }
+                _dibDc = IntPtr.Zero;
+            }
+            _dibBits = IntPtr.Zero;
+            _dibW = 0;
+            _dibH = 0;
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            if (_fxRegistered) { Fx.Unregister(this); _fxRegistered = false; }
+            if (_hoverIntentTimer != null) { try { _hoverIntentTimer.Stop(); _hoverIntentTimer.Dispose(); } catch { } _hoverIntentTimer = null; }
+            DisposeCardCache();
+            DisposeBackdrop();
+            DisposeDibSurface();
+            base.OnFormClosed(e);
+        }
+    }
+
+    // --------------------------------------------------------- 二级液态设置菜单控制器 ---
+    internal sealed class GlassSettingsMenu : IDisposable
+    {
+        private static readonly string[] BgSwatches = {
+            "#0F172A", "#1E3A5F", "#2D1F4B", "#153B34",
+            "#3A2328", "#DCEBFF", "#EAE2F8", "#F5EFE6"
+        };
+
+        private readonly Config _cfg;
+        private readonly MainForm _main;
+        private GlassMenuSheet _level1;
+        private GlassMenuSheet _level2;
+        private List<GlassMenuItem> _rootItems;
+        private bool _modalDialogOpen;
+        private bool _suppressDeactivate;
+        private int _lastClosedTick;
+
+        public GlassSettingsMenu(Config cfg, MainForm main)
+        {
+            _cfg = cfg;
+            _main = main;
+        }
+
+        public bool IsOpen
+        {
+            get { return _level1 != null && !_level1.IsDisposed && _level1.Visible && !_level1.IsClosing; }
+        }
+
+        public bool WasJustClosed
+        {
+            get { return unchecked(Environment.TickCount - _lastClosedTick) < 220; }
+        }
+
+        public bool ContainsWindowFocus()
+        {
+            if (_modalDialogOpen) return true;
+            if (_level1 != null && !_level1.IsDisposed && _level1.Visible && _level1.ContainsFocus) return true;
+            if (_level2 != null && !_level2.IsDisposed && _level2.Visible && _level2.ContainsFocus) return true;
+            return false;
+        }
+
+        public void ShowUnder(Rectangle screenAnchor)
+        {
+            EnsureSheets();
+            _rootItems = BuildLevel1Items();
+            _level1.SetItems(_rootItems, Tok.Px(232));
+            _level1.ActiveSubIndex = -1;
+            if (_level2 != null && !_level2.IsDisposed && _level2.Visible) _level2.CloseImmediate();
+
+            float op = Tok.G.Opaque ? 1f : (float)Math.Max(0.84, Math.Min(1.0, _cfg.WindowOpacity / 100.0));
+            _level1.ShowDownFromAnchor(_main.ActiveHostForm, screenAnchor, op);
+        }
+
+        public void CloseAnimated()
+        {
+            _lastClosedTick = Environment.TickCount;
+            if (_level2 != null && !_level2.IsDisposed && _level2.Visible) _level2.CloseAnimated();
+            if (_level1 != null && !_level1.IsDisposed && _level1.Visible)
+            {
+                _level1.ActiveSubIndex = -1;
+                _level1.CloseAnimated();
+            }
+        }
+
+        public void CloseImmediate()
+        {
+            _lastClosedTick = Environment.TickCount;
+            if (_level2 != null && !_level2.IsDisposed && _level2.Visible) _level2.CloseImmediate();
+            if (_level1 != null && !_level1.IsDisposed && _level1.Visible)
+            {
+                _level1.ActiveSubIndex = -1;
+                _level1.CloseImmediate();
+            }
+        }
+
+        public void CloseSubMenu()
+        {
+            if (_level1 != null && !_level1.IsDisposed) _level1.ActiveSubIndex = -1;
+            if (_level2 != null && !_level2.IsDisposed && _level2.Visible) _level2.CloseAnimated();
+        }
+
+        public void OpenSubMenuFor(int rootIdx)
+        {
+            if (_rootItems == null || rootIdx < 0 || rootIdx >= _rootItems.Count) return;
+            GlassMenuItem cat = _rootItems[rootIdx];
+            if (cat.Kind != GlassMenuItemKind.SubMenu || cat.BuildSubItems == null) return;
+            EnsureSheets();
+            if (_level1 == null || _level1.IsDisposed || !_level1.Visible) return;
+
+            _level1.ActiveSubIndex = rootIdx;
+            List<GlassMenuItem> subItems = cat.BuildSubItems();
+            int subW = (cat.SubKey == "bg" || cat.SubKey == "grid" || cat.SubKey == "appearance") ? Tok.Px(264) : Tok.Px(252);
+            _level2.SetItems(subItems, subW);
+            float op = Tok.G.Opaque ? 1f : (float)Math.Max(0.84, Math.Min(1.0, _cfg.WindowOpacity / 100.0));
+            _level2.ShowBesideParentRow(_main.ActiveHostForm, _level1.CardScreenRect, _level1.ItemScreenRect(rootIdx), op);
+        }
+
+        public void CloseAndInvoke(Action act)
+        {
+            CloseAnimated();
+            if (act == null) return;
+            Form host = _main.ActiveHostForm;
+            if (host != null && !host.IsDisposed && host.IsHandleCreated)
+                host.BeginInvoke((MethodInvoker)delegate { act(); });
+            else
+                act();
+        }
+
+        public void OnSheetDeactivated()
+        {
+            if (_modalDialogOpen || _suppressDeactivate) return;
+            if (_level1 == null || _level1.IsDisposed || !_level1.IsHandleCreated) return;
+            try
+            {
+                _level1.BeginInvoke((MethodInvoker)delegate
+                {
+                    if (_modalDialogOpen || _suppressDeactivate) return;
+                    if (!ContainsWindowFocus()) CloseAnimated();
+                });
+            }
+            catch { }
+        }
+
+        public void OnThemeChanged()
+        {
+            if (_level1 != null && !_level1.IsDisposed) _level1.RefreshTheme(true);
+            if (_level2 != null && !_level2.IsDisposed) _level2.RefreshTheme(true);
+        }
+
+        public void SyncAllValues()
+        {
+            if (_level1 != null && !_level1.IsDisposed) _level1.SyncValuesFromConfig();
+            if (_level2 != null && !_level2.IsDisposed) _level2.SyncValuesFromConfig();
+        }
+
+        // ---- 离线渲染接口（用于预览截图校验） ----
+        public Bitmap RenderPreviewComposite(Bitmap sceneBg, int openSubIdx)
+        {
+            EnsureSheets();
+            _rootItems = BuildLevel1Items();
+            int w1 = Tok.Px(232);
+            _level1.SetItems(_rootItems, w1);
+            _level1.ActiveSubIndex = openSubIdx;
+
+            List<GlassMenuItem> subItems = (openSubIdx >= 0 && openSubIdx < _rootItems.Count && _rootItems[openSubIdx].BuildSubItems != null)
+                ? _rootItems[openSubIdx].BuildSubItems() : null;
+            int w2 = Tok.Px(264);
+            if (subItems != null) _level2.SetItems(subItems, w2);
+
+            int totalW = sceneBg != null ? sceneBg.Width : Tok.Px(640);
+            int totalH = sceneBg != null ? sceneBg.Height : Tok.Px(480);
+            Bitmap outBmp = new Bitmap(totalW, totalH, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(outBmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                if (sceneBg != null) g.DrawImageUnscaled(sceneBg, 0, 0);
+                else g.Clear(Tok.P.CanvasBg);
+
+                int p1X = Tok.Px(24);
+                int p1Y = Tok.Px(24);
+                using (Bitmap crop1 = CropSafe(sceneBg, p1X, p1Y, _level1.Width, _level1.Height))
+                using (Bitmap snap1 = _level1.RenderOfflineSnapshot(crop1))
+                    g.DrawImageUnscaled(snap1, p1X, p1Y);
+
+                if (subItems != null)
+                {
+                    int p2X = p1X + _level1.Width - Tok.Px(34);
+                    int p2Y = p1Y + Tok.Px(4) + openSubIdx * Tok.Px(38);
+                    using (Bitmap crop2 = CropSafe(sceneBg, p2X, p2Y, _level2.Width, _level2.Height))
+                    using (Bitmap snap2 = _level2.RenderOfflineSnapshot(crop2))
+                        g.DrawImageUnscaled(snap2, p2X, p2Y);
+                }
+            }
+            return outBmp;
+        }
+
+        private static Bitmap CropSafe(Bitmap src, int x, int y, int w, int h)
+        {
+            if (src == null || w <= 0 || h <= 0) return null;
+            Bitmap dst = new Bitmap(w, h, PixelFormat.Format32bppRgb);
+            using (Graphics g = Graphics.FromImage(dst))
+            {
+                g.Clear(Tok.P.CanvasBg);
+                g.DrawImage(src, new Rectangle(0, 0, w, h), new Rectangle(x, y, w, h), GraphicsUnit.Pixel);
+            }
+            return dst;
+        }
+
+        private void EnsureSheets()
+        {
+            if (_level1 == null || _level1.IsDisposed) _level1 = new GlassMenuSheet(this, false);
+            if (_level2 == null || _level2.IsDisposed) _level2 = new GlassMenuSheet(this, true);
+        }
+
+        // ---- 菜单内容定义（一级 5 大分类 + 快捷入口；二级完整液态玻璃控件） ----
+        private List<GlassMenuItem> BuildLevel1Items()
+        {
+            List<GlassMenuItem> list = new List<GlassMenuItem>();
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.SubMenu,
+                SubKey = "appearance",
+                Glyph = "\uE790",
+                Label = "外观与主题",
+                BuildSubItems = BuildSubAppearance
+            });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.SubMenu,
+                SubKey = "bg",
+                Glyph = "\uEB9F",
+                Label = "背景与模糊",
+                BuildSubItems = BuildSubBackground
+            });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.SubMenu,
+                SubKey = "grid",
+                Glyph = "\uE80A",
+                Label = "图标与网格",
+                BuildSubItems = BuildSubGrid
+            });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.SubMenu,
+                SubKey = "general",
+                Glyph = "\uE7E8",
+                Label = "启动与窗口",
+                BuildSubItems = BuildSubGeneral
+            });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.SubMenu,
+                SubKey = "data",
+                Glyph = "\uE838",
+                Label = "目录与数据",
+                BuildSubItems = BuildSubData
+            });
+            list.Add(new GlassMenuItem { Kind = GlassMenuItemKind.Separator });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Action,
+                Glyph = "\uE713",
+                Label = "完整设置窗口…",
+                CloseOnClick = true,
+                OnClick = delegate { _main.ShowFullSettings(); }
+            });
+            return list;
+        }
+
+        private List<GlassMenuItem> BuildSubAppearance()
+        {
+            List<GlassMenuItem> list = new List<GlassMenuItem>();
+            list.Add(new GlassMenuItem { Kind = GlassMenuItemKind.Header, Label = "主题模式" });
+            list.Add(MakeRadio("跟随系统", delegate { return _cfg.Appearance == Appearance.Auto; }, delegate { SetAppearance(Appearance.Auto); }));
+            list.Add(MakeRadio("浅色模式", delegate { return _cfg.Appearance == Appearance.Light; }, delegate { SetAppearance(Appearance.Light); }));
+            list.Add(MakeRadio("深色模式", delegate { return _cfg.Appearance == Appearance.Dark; }, delegate { SetAppearance(Appearance.Dark); }));
+            list.Add(new GlassMenuItem { Kind = GlassMenuItemKind.Separator });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Slider,
+                Label = "窗口不透明度",
+                MinVal = 75,
+                MaxVal = 100,
+                GetInt = delegate { return Math.Max(75, Math.Min(100, _cfg.WindowOpacity)); },
+                FormatInt = delegate(int v) { return v + "%"; },
+                SetInt = delegate(int v)
+                {
+                    _cfg.WindowOpacity = v;
+                    _main.ApplyWindowOpacity();
+                    _main.ScheduleSave();
+                }
+            });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Toggle,
+                Glyph = "\uE81E",
+                Label = "隐藏背景（桌面悬浮）",
+                GetBool = delegate { return _cfg.HideBackground; },
+                SetBool = delegate(bool v)
+                {
+                    _suppressDeactivate = true;
+                    try { _main.SetHideBackground(v, true); }
+                    finally { _suppressDeactivate = false; }
+                    if (_level1 != null && !_level1.IsDisposed && _level1.Visible)
+                    {
+                        _level1.Owner = _main.ActiveHostForm;
+                        if (_level2 != null && !_level2.IsDisposed && _level2.Visible) _level2.Owner = _main.ActiveHostForm;
+                        Native.SetForegroundWindow(_level1.Handle);
+                        _level1.Activate();
+                    }
+                }
+            });
+            return list;
+        }
+
+        private List<GlassMenuItem> BuildSubBackground()
+        {
+            List<GlassMenuItem> list = new List<GlassMenuItem>();
+            list.Add(new GlassMenuItem { Kind = GlassMenuItemKind.Header, Label = "背景样式" });
+            list.Add(MakeRadio("默认液态渐变", delegate { return _cfg.BgMode == 0; }, delegate { _cfg.BgMode = 0; ApplyBgLive(); }));
+            list.Add(MakeRadio("自定义纯色", delegate { return _cfg.BgMode == 1; }, delegate { _cfg.BgMode = 1; ApplyBgLive(); }));
+            list.Add(MakeRadio("自定义图片", delegate { return _cfg.BgMode == 2; }, delegate { _cfg.BgMode = 2; ApplyBgLive(); }));
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Swatches,
+                Swatches = BgSwatches,
+                GetActiveSwatch = delegate { return _cfg.BgMode == 1 ? _cfg.BgColor : ""; },
+                OnSwatchClick = delegate(string hex)
+                {
+                    _cfg.BgMode = 1;
+                    _cfg.BgColor = hex;
+                    ApplyBgLive();
+                }
+            });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Action,
+                Glyph = "\uE790",
+                Label = "调色盘选色…",
+                CloseOnClick = false,
+                OnClick = PickColorFromMenu
+            });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Action,
+                Glyph = "\uEB9F",
+                Label = "选择背景图片…",
+                CloseOnClick = false,
+                OnClick = PickImageFromMenu
+            });
+            list.Add(new GlassMenuItem { Kind = GlassMenuItemKind.Separator });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Toggle,
+                Label = "背景高斯模糊",
+                GetBool = delegate { return _cfg.BgBlur; },
+                SetBool = delegate(bool v) { _cfg.BgBlur = v; ApplyBgLive(); }
+            });
+            list.Add(new GlassMenuItem { Kind = GlassMenuItemKind.Header, Label = "模糊强度" });
+            list.Add(MakeRadio("柔和", delegate { return _cfg.BgBlurLevel == 0; }, delegate { _cfg.BgBlurLevel = 0; _cfg.BgBlur = true; ApplyBgLive(); }));
+            list.Add(MakeRadio("标准", delegate { return _cfg.BgBlurLevel == 1; }, delegate { _cfg.BgBlurLevel = 1; _cfg.BgBlur = true; ApplyBgLive(); }));
+            list.Add(MakeRadio("浓雾", delegate { return _cfg.BgBlurLevel == 2; }, delegate { _cfg.BgBlurLevel = 2; _cfg.BgBlur = true; ApplyBgLive(); }));
+            return list;
+        }
+
+        private List<GlassMenuItem> BuildSubGrid()
+        {
+            List<GlassMenuItem> list = new List<GlassMenuItem>();
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Slider,
+                Label = "图标大小",
+                MinVal = Config.IconSizeMin,
+                MaxVal = Config.IconSizeMax,
+                GetInt = delegate { return Math.Max(Config.IconSizeMin, Math.Min(Config.IconSizeMax, _cfg.IconSize)); },
+                FormatInt = delegate(int v) { return v + " px"; },
+                SetInt = delegate(int v)
+                {
+                    _cfg.IconSize = v;
+                    _main.ApplyIconSizeFromConfigFast();
+                    _main.ScheduleSave();
+                }
+            });
+            list.Add(new GlassMenuItem { Kind = GlassMenuItemKind.Header, Label = "网格间距" });
+            list.Add(MakeRadio("紧凑", delegate { return _cfg.Gap <= 10; }, delegate { _cfg.Gap = 8; _main.ApplyLayoutFromConfig(); }));
+            list.Add(MakeRadio("标准", delegate { return _cfg.Gap > 10 && _cfg.Gap <= 18; }, delegate { _cfg.Gap = 14; _main.ApplyLayoutFromConfig(); }));
+            list.Add(MakeRadio("宽松", delegate { return _cfg.Gap > 18; }, delegate { _cfg.Gap = 22; _main.ApplyLayoutFromConfig(); }));
+            list.Add(new GlassMenuItem { Kind = GlassMenuItemKind.Separator });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Toggle,
+                Label = "固定每行列数",
+                GetBool = delegate { return !_cfg.LayoutAuto; },
+                SetBool = delegate(bool v) { _cfg.LayoutAuto = !v; _main.ApplyLayoutFromConfig(); }
+            });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Stepper,
+                Label = "固定列数",
+                MinVal = 1,
+                MaxVal = 20,
+                StepVal = 1,
+                GetInt = delegate { return Math.Max(1, Math.Min(20, _cfg.Columns)); },
+                SetInt = delegate(int v) { _cfg.Columns = v; _cfg.LayoutAuto = false; _main.ApplyLayoutFromConfig(); SyncAllValues(); }
+            });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Toggle,
+                Label = "显示图标名称",
+                GetBool = delegate { return _cfg.ShowLabels; },
+                SetBool = delegate(bool v) { _cfg.ShowLabels = v; _main.ApplyLayoutFromConfig(); }
+            });
+            return list;
+        }
+
+        private List<GlassMenuItem> BuildSubGeneral()
+        {
+            List<GlassMenuItem> list = new List<GlassMenuItem>();
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Toggle,
+                Label = "启动后自动退出",
+                GetBool = delegate { return _cfg.ExitAfterLaunch; },
+                SetBool = delegate(bool v) { _main.SetExitAfterLaunch(v, false); }
+            });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Toggle,
+                Label = "关闭窗口直接退出",
+                GetBool = delegate { return _cfg.CloseToExit; },
+                SetBool = delegate(bool v) { _cfg.CloseToExit = v; _main.SaveNow(); }
+            });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Toggle,
+                Label = "开机静默自启",
+                GetBool = delegate { return MainForm.AutostartEnabled(); },
+                SetBool = delegate(bool v) { MainForm.ToggleAutostart(); SyncAllValues(); }
+            });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Toggle,
+                Label = "自动收录新装软件",
+                GetBool = delegate { return _cfg.AutoImportNewApps; },
+                SetBool = delegate(bool v) { _cfg.AutoImportNewApps = v; _main.SaveNow(); _main.RestartWatcher(); }
+            });
+            list.Add(new GlassMenuItem { Kind = GlassMenuItemKind.Separator });
+            list.Add(new GlassMenuItem { Kind = GlassMenuItemKind.Header, Label = "窗口尺寸预设" });
+            list.Add(MakeRadio("小巧 800×560", delegate { return IsPresetSize(800, 560); }, delegate { _main.ApplyWindowSize(Tok.Px(800), Tok.Px(560)); }));
+            list.Add(MakeRadio("标准 980×720", delegate { return IsPresetSize(980, 720); }, delegate { _main.ApplyWindowSize(Tok.Px(980), Tok.Px(720)); }));
+            list.Add(MakeRadio("宽屏 1180×760", delegate { return IsPresetSize(1180, 760); }, delegate { _main.ApplyWindowSize(Tok.Px(1180), Tok.Px(760)); }));
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Toggle,
+                Label = "固定窗口大小",
+                GetBool = delegate { return _cfg.WinLock; },
+                SetBool = delegate(bool v) { _main.SetWindowLocked(v); }
+            });
+            return list;
+        }
+
+        private List<GlassMenuItem> BuildSubData()
+        {
+            List<GlassMenuItem> list = new List<GlassMenuItem>();
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Action,
+                Glyph = "\uE838",
+                Label = "打开扫描目录",
+                CloseOnClick = true,
+                OnClick = delegate { _main.OpenFolder(); }
+            });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Action,
+                Glyph = "\uE72C",
+                Label = "重新扫描列表",
+                Hint = "F5",
+                CloseOnClick = true,
+                OnClick = delegate { _main.ReloadItems(); }
+            });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Action,
+                Glyph = "\uE896",
+                Label = "立即整合本机软件",
+                CloseOnClick = true,
+                OnClick = delegate
+                {
+                    int added = AutoWatch.ScanSystemShortcuts(_cfg, true);
+                    if (added > 0) _main.ReloadItems();
+                    _main.ShowToastMessage(added > 0 ? "已整合 " + added + " 个本机软件" : "本机桌面与开始菜单暂无新软件");
+                }
+            });
+            list.Add(new GlassMenuItem { Kind = GlassMenuItemKind.Separator });
+            list.Add(new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Action,
+                Glyph = "\uE713",
+                Label = "热键 / 路径 / 导入导出…",
+                CloseOnClick = true,
+                OnClick = delegate { _main.ShowFullSettings(); }
+            });
+            return list;
+        }
+
+        private static GlassMenuItem MakeRadio(string label, Func<bool> getSel, Action onClick)
+        {
+            return new GlassMenuItem
+            {
+                Kind = GlassMenuItemKind.Radio,
+                Label = label,
+                GetBool = getSel,
+                OnClick = onClick,
+                CloseOnClick = false
+            };
+        }
+
+        private bool IsPresetSize(int w, int h)
+        {
+            int cw = (int)Math.Round(_main.CurrentClientSize.Width / Tok.Dpi);
+            int ch = (int)Math.Round(_main.CurrentClientSize.Height / Tok.Dpi);
+            return Math.Abs(cw - w) <= 28 && Math.Abs(ch - h) <= 28;
+        }
+
+        private void SetAppearance(Appearance app)
+        {
+            _cfg.Appearance = app;
+            _main.ScheduleSave();
+            _main.ApplyThemeFromConfigSmooth();
+            OnThemeChanged();
+        }
+
+        private void ApplyBgLive()
+        {
+            _main.SaveNow();
+            _main.ApplyBackdropFromConfig();
+            OnThemeChanged();
+            SyncAllValues();
+        }
+
+        private void PickColorFromMenu()
+        {
+            _modalDialogOpen = true;
+            try
+            {
+                using (ColorDialog d = new ColorDialog())
+                {
+                    d.FullOpen = true;
+                    d.AnyColor = true;
+                    d.Color = Tok.ParseHexColor(_cfg.BgColor, Tok.BgColorValue);
+                    if (d.ShowDialog(_level1 != null && !_level1.IsDisposed ? (IWin32Window)_level1 : _main.ActiveHostForm) == DialogResult.OK)
+                    {
+                        _cfg.BgMode = 1;
+                        _cfg.BgColor = Tok.FormatHexColor(d.Color);
+                        ApplyBgLive();
+                    }
+                }
+            }
+            finally
+            {
+                _modalDialogOpen = false;
+                if (_level1 != null && !_level1.IsDisposed && _level1.Visible)
+                {
+                    Native.SetForegroundWindow(_level1.Handle);
+                    _level1.Activate();
+                }
+            }
+        }
+
+        private void PickImageFromMenu()
+        {
+            _modalDialogOpen = true;
+            try
+            {
+                using (OpenFileDialog d = new OpenFileDialog())
+                {
+                    d.Title = "选择背景图片";
+                    d.Filter = "图片文件 (*.png;*.jpg;*.jpeg;*.bmp)|*.png;*.jpg;*.jpeg;*.bmp|所有文件 (*.*)|*.*";
+                    if (d.ShowDialog(_level1 != null && !_level1.IsDisposed ? (IWin32Window)_level1 : _main.ActiveHostForm) == DialogResult.OK)
+                    {
+                        _cfg.BgMode = 2;
+                        _cfg.BgImagePath = d.FileName;
+                        ApplyBgLive();
+                    }
+                }
+            }
+            finally
+            {
+                _modalDialogOpen = false;
+                if (_level1 != null && !_level1.IsDisposed && _level1.Visible)
+                {
+                    Native.SetForegroundWindow(_level1.Handle);
+                    _level1.Activate();
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            if (_level2 != null && !_level2.IsDisposed) { try { _level2.Close(); _level2.Dispose(); } catch { } }
+            if (_level1 != null && !_level1.IsDisposed) { try { _level1.Close(); _level1.Dispose(); } catch { } }
+            _level2 = null;
+            _level1 = null;
         }
     }
 }

@@ -9,6 +9,8 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
 using System.Windows.Forms;
 
 namespace QuickLaunch
@@ -17,11 +19,13 @@ namespace QuickLaunch
     {
         private sealed class CellFx
         {
-            public Anim Hover = new Anim(0f);
-            public Spring Scale = new Spring(1f, 340f, 23f);
-            public Spring Lift = new Spring(0f, 340f, 23f);
-            public Spring IconScale = new Spring(1f, 360f, 24f);
+            public Spring Hover = new Spring(0f, 280f, 26f);
+            public Spring Lift = new Spring(0f, 320f, 22f);
+            public Spring IconScale = new Spring(1f, 340f, 22f);
+            public Spring TiltX = new Spring(0f, 260f, 22f);
+            public Spring TiltY = new Spring(0f, 260f, 22f);
             public Ripple Ripple = new Ripple();
+            public Anim Burst = new Anim(0f);
         }
 
         private List<AppItem> _items = new List<AppItem>();
@@ -31,6 +35,7 @@ namespace QuickLaunch
         private bool _showLabels = true;
         private Font _labelFont;
         private int _labelH;
+        private int _oneLineH;
 
         private int _tw, _th, _pad, _gap, _cols = 1;
         private int _gapLogical = 14;
@@ -47,11 +52,27 @@ namespace QuickLaunch
         private bool _gridFocus;
         private bool _kbdNav;
 
+        // 方案 A：全局唯一游走液态玻璃光垫（内容坐标系，带速度拉伸与主色平滑过渡）
+        private readonly Spring _pillX = new Spring(0f, 340f, 25f);
+        private readonly Spring _pillY = new Spring(0f, 340f, 25f);
+        private readonly Spring _pillW = new Spring(92f, 340f, 25f);
+        private readonly Spring _pillH = new Spring(104f, 340f, 25f);
+        private readonly Spring _pillAlpha = new Spring(0f, 280f, 26f);
+        private readonly Spring _pillR = new Spring(255f, 240f, 26f);
+        private readonly Spring _pillG = new Spring(255f, 240f, 26f);
+        private readonly Spring _pillB = new Spring(255f, 240f, 26f);
+        private bool _pillInit;
+        private Rectangle _lastPillDirty;
+        private Bitmap _pillSceneBmp;
+
         private readonly Anim _bar = new Anim(0.35f);
+        private long _cascadeStartMs = -1;
+        private bool _cascadeActive;
 
         public event EventHandler SelectionChanged;
         public event EventHandler ActivateItem;
         public event EventHandler ContextMenuRequested;
+        public event EventHandler<int> CtrlWheelDelta;
 
         public string EmptyTitle = "还没有任何项目";
         public string EmptyHint = "把快捷方式放进扫描目录，或点右上角 + 添加文件 / 文件夹 / 网址";
@@ -88,11 +109,42 @@ namespace QuickLaunch
             _fixedCols = fixedColumns;
             _hover = -1;
             _press = -1;
+            _pillInit = false;
+            _pillAlpha.Jump(0f);
+            _lastPillDirty = Rectangle.Empty;
 
             Recalc();
             Relayout();
             if (_selected >= _items.Count) _selected = _items.Count - 1;
+            UpdatePillTarget();
             Invalidate(ClientRectangle);
+        }
+
+        public void TriggerCascade()
+        {
+            if (Fx.ReducedMotion || _items.Count == 0)
+            {
+                _cascadeActive = false;
+                _cascadeStartMs = -1;
+                return;
+            }
+            _cascadeStartMs = Fx.NowMs;
+            _cascadeActive = true;
+            Fx.Request();
+            Invalidate(ClientRectangle);
+        }
+
+        private float CascadeProgress(int index)
+        {
+            if (!_cascadeActive || _cascadeStartMs < 0) return 1f;
+            int col = index % Math.Max(1, _cols);
+            int row = index / Math.Max(1, _cols);
+            int wave = Math.Min(10, col + row);
+            float elapsed = (float)(Fx.NowMs - _cascadeStartMs) - wave * 15f;
+            if (elapsed <= 0f) return 0f;
+            const float dur = 200f;
+            if (elapsed >= dur) return 1f;
+            return Ease.Pop(elapsed / dur);
         }
 
         public void SetLayout(int gapLogical, bool autoColumns, int fixedColumns, bool showLabels)
@@ -101,8 +153,23 @@ namespace QuickLaunch
             _autoCols = autoColumns;
             _fixedCols = fixedColumns;
             _showLabels = showLabels;
+            _pillInit = false;
             Recalc();
             Relayout();
+            UpdatePillTarget();
+            Invalidate(ClientRectangle);
+        }
+
+        public void SetIconSizeFast(int iconSize)
+        {
+            int next = Math.Max(Tok.Px(24), iconSize);
+            if (_iconSize == next) return;
+            _iconSize = next;
+            _pillInit = false;
+            _lastPillDirty = Rectangle.Empty;
+            Recalc();
+            Relayout();
+            UpdatePillTarget();
             Invalidate(ClientRectangle);
         }
 
@@ -113,20 +180,91 @@ namespace QuickLaunch
             _labelFont = _iconSize >= Tok.Px(76) ? Tok.FBody : Tok.FCaption;
             if (_showLabels)
             {
+                Size one = TextRenderer.MeasureText("名称", _labelFont,
+                    new Size(Tok.Px(600), Tok.Px(600)),
+                    TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
                 Size two = TextRenderer.MeasureText("名称\n名称", _labelFont,
                     new Size(Tok.Px(600), Tok.Px(600)),
                     TextFormatFlags.WordBreak | TextFormatFlags.NoPadding);
-                _labelH = two.Height;
+                _oneLineH = one.Height + Tok.Px(2);
+                _labelH = two.Height + Tok.Px(2);
             }
-            else _labelH = 0;
+            else { _oneLineH = 0; _labelH = 0; }
 
-            int padTop = Tok.Px(8);
-            int padBot = Tok.Px(6);
-            int gapLabel = Tok.Px(5);
-            _tw = Math.Max(_iconSize + Tok.Px(20), Tok.Px(84));
-            _th = padTop + _iconSize + (_showLabels ? gapLabel + _labelH : Tok.Px(2)) + padBot;
-            _pad = Tok.Px(18);
+            int padTop = Tok.Px(12);
+            int padBot = Tok.Px(8);
+            int gapLabel = Tok.Px(6);
+            _tw = Math.Max(_iconSize + Tok.Px(22), Tok.Px(86));
+            _th = padTop + _iconSize + (_showLabels ? gapLabel + _labelH : Tok.Px(6)) + padBot;
+            _pad = Tok.Px(26);
             _gap = Tok.Px(_gapLogical);
+        }
+
+        private Rectangle StageRect()
+        {
+            int mx = Tok.Px(16);
+            int mt = Tok.Px(4);
+            int mb = Tok.Px(8);
+            return new Rectangle(mx, mt, Math.Max(Tok.Px(80), ClientSize.Width - mx * 2), Math.Max(Tok.Px(60), ClientSize.Height - mt - mb));
+        }
+
+        private void PaintGridStageBase(Graphics g)
+        {
+            if (Tok.G.Opaque) return;
+            Rectangle sr = StageRect();
+            if (sr.Width < 32 || sr.Height < 32) return;
+            int rad = Tok.Px(26);
+            bool dark = Tok.P.IsDark;
+
+            // 1) 轻盈浮空环境影，将图标舞台托离背景画布
+            LiquidLens.DrawCachedSquircleShadow(g, new RectangleF(sr.X, sr.Y, sr.Width, sr.Height), rad, dark ? 0.44f : 0.16f, 0f, Tok.Pf(5f));
+
+            using (GraphicsPath gp = Tok.Squircle(sr, rad))
+            {
+                Color cTop = dark ? Tok.Alpha(Color.White, 0.075f) : Tok.Alpha(Color.White, 0.56f);
+                Color cBot = dark ? Tok.Alpha(Color.White, 0.032f) : Tok.Alpha(Tok.H("#F3F7FD"), 0.34f);
+                using (LinearGradientBrush fill = new LinearGradientBrush(
+                    new Point(sr.X, sr.Y), new Point(sr.X, sr.Bottom), cTop, cBot))
+                    g.FillPath(fill, gp);
+
+                // 顶部柔和曲面玻璃穹顶反光
+                GraphicsState st = g.Save();
+                try
+                {
+                    g.SetClip(gp, CombineMode.Intersect);
+                    Rectangle topR = new Rectangle(sr.X, sr.Y, sr.Width, Math.Max(Tok.Px(34), sr.Height / 5));
+                    using (LinearGradientBrush sheen = new LinearGradientBrush(
+                        new Point(topR.X, topR.Y), new Point(topR.X, topR.Bottom),
+                        Tok.Alpha(Color.White, dark ? 0.085f : 0.36f), Tok.Alpha(Color.White, 0f)))
+                        g.FillRectangle(sheen, topR);
+                }
+                finally { g.Restore(st); }
+            }
+        }
+
+        private void PaintGridStageRim(Graphics g)
+        {
+            if (Tok.G.Opaque) return;
+            Rectangle sr = StageRect();
+            if (sr.Width < 32 || sr.Height < 32) return;
+            int rad = Tok.Px(26);
+            bool dark = Tok.P.IsDark;
+
+            Rectangle inner = Rectangle.Inflate(sr, -1, -1);
+            if (inner.Width > 8 && inner.Height > 8)
+            {
+                using (GraphicsPath ip = Tok.Squircle(inner, Math.Max(4, rad - 1)))
+                using (LinearGradientBrush rim = new LinearGradientBrush(
+                    new Point(inner.X, inner.Y), new Point(inner.Right, inner.Bottom),
+                    Tok.Alpha(Color.White, dark ? 0.28f : 0.92f),
+                    Tok.Alpha(Color.White, dark ? 0.08f : 0.28f)))
+                using (Pen rp = new Pen(rim, 1.15f))
+                    g.DrawPath(rp, ip);
+            }
+
+            using (GraphicsPath op = Tok.Squircle(sr, rad))
+            using (Pen pen = new Pen(dark ? Tok.Alpha(Color.White, 0.16f) : Tok.Alpha(Tok.H("#0F172A"), 0.075f), 1f))
+                g.DrawPath(pen, op);
         }
 
         private int BarWidth { get { return Tok.Px(10); } }
@@ -212,22 +350,125 @@ namespace QuickLaunch
             CellFx fx = _fx[idx];
             if (idx == _press)
             {
-                fx.Scale.To(0.95f, true);
-                fx.Lift.To(0.5f, true);
-                fx.IconScale.To(0.94f, true);
+                fx.Lift.To(1.0f, true);
+                fx.IconScale.To(0.93f, true);
             }
             else if (idx == _hover)
             {
-                fx.Scale.To(1.042f, true);
-                fx.Lift.To(-3.8f, true);
-                fx.IconScale.To(1.075f, true);
+                fx.Lift.To(-2.5f, true);
+                fx.IconScale.To(1.07f, true);
             }
             else
             {
-                fx.Scale.To(1f, true);
                 fx.Lift.To(0f, true);
                 fx.IconScale.To(1f, true);
+                fx.TiltX.To(0f, true);
+                fx.TiltY.To(0f, true);
             }
+        }
+
+        private void UpdateCellTilt(int idx, PointF pt)
+        {
+            if (idx < 0 || idx >= _fx.Count) return;
+            Rectangle card = CardRect(idx);
+            float cx = card.X + card.Width * 0.5f;
+            float cy = card.Y + Tok.Px(12) + _iconSize * 0.5f;
+            float half = Math.Max(16f, _iconSize * 0.58f);
+            float tx = (pt.X - cx) / half;
+            float ty = (pt.Y - cy) / half;
+            if (tx < -0.55f) tx = -0.55f; else if (tx > 0.55f) tx = 0.55f;
+            if (ty < -0.55f) ty = -0.55f; else if (ty > 0.55f) ty = 0.55f;
+            _fx[idx].TiltX.To(tx, true);
+            _fx[idx].TiltY.To(ty, true);
+        }
+
+        private int EstimateLabelVisualH(int idx)
+        {
+            if (!_showLabels || _labelH <= 0 || idx < 0 || idx >= _items.Count) return 0;
+            string name = _items[idx].Name;
+            if (string.IsNullOrEmpty(name)) return _oneLineH;
+            int w = TextRenderer.MeasureText(name, _labelFont,
+                new Size(Tok.Px(600), Tok.Px(100)), TextFormatFlags.SingleLine | TextFormatFlags.NoPadding).Width;
+            return w <= Math.Max(8, _tw - Tok.Px(8)) ? _oneLineH : _labelH;
+        }
+
+        private void UpdatePillTarget()
+        {
+            int target = _hover >= 0 ? _hover : (_kbdNav && _gridFocus && _selected >= 0 ? _selected : -1);
+            if (target >= 0 && target < _items.Count)
+            {
+                int col = target % Math.Max(1, _cols);
+                int row = target / Math.Max(1, _cols);
+                int left = GridLeft();
+                float cellX = left + col * (_tw + _gap);
+                float cellY = _pad + row * (_th + _gap);
+                // 按图标顶部至实际 1/2 行名称底部的精确中点对称包覆，让图标与文字在游走光垫内视觉完全居中
+                float visTop = cellY + Tok.Px(12);
+                int actLabelH = EstimateLabelVisualH(target);
+                float visBot = visTop + _iconSize + (_showLabels && actLabelH > 0 ? Tok.Px(6) + actLabelH : 0f);
+                float padV = Tok.Px(18);
+                float targetW = Math.Max(_tw + Tok.Px(22), _iconSize + Tok.Px(48));
+                float targetH = (visBot - visTop) + padV * 2f;
+                float cx = cellX + (_tw - targetW) * 0.5f;
+                float cy = (visTop + visBot) * 0.5f - targetH * 0.5f;
+                Color tone = _items[target].GlowColor.IsEmpty ? Color.White : _items[target].GlowColor;
+
+                if (!_pillInit || _pillAlpha.Value <= 0.04f)
+                {
+                    _pillX.Jump(cx);
+                    _pillY.Jump(cy);
+                    _pillW.Jump(targetW);
+                    _pillH.Jump(targetH);
+                    _pillR.Jump(tone.R);
+                    _pillG.Jump(tone.G);
+                    _pillB.Jump(tone.B);
+                    _pillInit = true;
+                }
+                else
+                {
+                    _pillX.To(cx, true);
+                    _pillY.To(cy, true);
+                    _pillW.To(targetW, true);
+                    _pillH.To(targetH, true);
+                    _pillR.To(tone.R, false);
+                    _pillG.To(tone.G, false);
+                    _pillB.To(tone.B, false);
+                }
+                _pillAlpha.To(1f, false);
+            }
+            else
+            {
+                _pillAlpha.To(0f, false);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_pillSceneBmp != null) { try { _pillSceneBmp.Dispose(); } catch { } _pillSceneBmp = null; }
+            }
+            base.Dispose(disposing);
+        }
+
+        private RectangleF CurrentPillRectF()
+        {
+            float speedX = Math.Min(Tok.Pf(14f), Math.Abs(_pillX.Velocity) * 0.012f);
+            float speedY = Math.Min(Tok.Pf(10f), Math.Abs(_pillY.Velocity) * 0.012f);
+            float pw = _pillW.Value + speedX - speedY * 0.20f;
+            float ph = _pillH.Value + speedY - speedX * 0.16f;
+            float screenY = _pillY.Value - ScrollOffset;
+            return new RectangleF(
+                _pillX.Value - (pw - _pillW.Value) * 0.5f,
+                screenY - (ph - _pillH.Value) * 0.5f,
+                pw, ph);
+        }
+
+        private Rectangle PillDirtyRect()
+        {
+            Rectangle r = Rectangle.Round(CurrentPillRectF());
+            int m = Tok.Px(30);
+            return Rectangle.Inflate(r, m, m);
         }
 
         // ------------------------------------------------------------ 交互 ---
@@ -244,25 +485,36 @@ namespace QuickLaunch
                 _kbdNav = false;
                 if (prev >= 0 && prev < _fx.Count)
                 {
-                    _fx[prev].Hover.To(0f, Tok.DurHover, Ease.Standard);
+                    _fx[prev].Hover.To(0f, false);
                     UpdateCellSpring(prev);
                     Invalidate(DispRect(prev));
                 }
                 if (_hover >= 0)
                 {
-                    _fx[_hover].Hover.To(1f, Tok.DurHover, Ease.Pop);
+                    _fx[_hover].Hover.To(1f, false);
                     UpdateCellSpring(_hover);
+                    UpdateCellTilt(_hover, _ptr);
                     SetSelected(_hover, false);
                     Invalidate(DispRect(_hover));
                 }
+                UpdatePillTarget();
+                InvalidatePillRegion();
                 Cursor = idx >= 0 ? Cursors.Hand : Cursors.Default;
                 ShowBar(true);
             }
             else if (_hover >= 0)
             {
-                // 刷新当前悬停卡片的光标折射高光与流光边
+                UpdateCellTilt(_hover, _ptr);
                 Invalidate(DispRect(_hover));
             }
+        }
+
+        private void InvalidatePillRegion()
+        {
+            Rectangle cur = PillDirtyRect();
+            Rectangle dirty = _lastPillDirty.IsEmpty ? cur : Rectangle.Union(_lastPillDirty, cur);
+            _lastPillDirty = cur;
+            Invalidate(dirty);
         }
 
         protected override void OnMouseLeave(EventArgs e)
@@ -273,9 +525,11 @@ namespace QuickLaunch
             _hasPtr = false;
             if (prev >= 0 && prev < _fx.Count)
             {
-                _fx[prev].Hover.To(0f, Tok.DurHover, Ease.Standard);
+                _fx[prev].Hover.To(0f, false);
                 UpdateCellSpring(prev);
             }
+            UpdatePillTarget();
+            InvalidatePillRegion();
             Cursor = Cursors.Default;
             ShowBar(false);
         }
@@ -310,9 +564,19 @@ namespace QuickLaunch
             int idx = IndexAt(e.Location);
             int pressedIdx = _press;
             _press = -1;
-            if (pressedIdx >= 0 && pressedIdx < _fx.Count) UpdateCellSpring(pressedIdx);
+            if (pressedIdx >= 0 && pressedIdx < _fx.Count)
+            {
+                UpdateCellSpring(pressedIdx);
+                _fx[pressedIdx].IconScale.Nudge(0f, 1.8f, true);
+            }
             if (idx >= 0 && idx == pressedIdx)
             {
+                if (pressedIdx < _fx.Count && !Fx.ReducedMotion)
+                {
+                    _fx[pressedIdx].Burst.Jump(0f);
+                    _fx[pressedIdx].Burst.To(1f, 340, Ease.Pop);
+                    Invalidate(DispRect(pressedIdx));
+                }
                 SetSelected(idx, false);
                 if (ActivateItem != null) ActivateItem(this, EventArgs.Empty);
             }
@@ -321,18 +585,25 @@ namespace QuickLaunch
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             base.OnMouseWheel(e);
+            if ((ModifierKeys & Keys.Control) == Keys.Control)
+            {
+                if (CtrlWheelDelta != null) CtrlWheelDelta(this, e.Delta > 0 ? 6 : -6);
+                return;
+            }
             ScrollBy(-e.Delta * 0.85f);
         }
 
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
+            _pillInit = false;
             Relayout();
+            UpdatePillTarget();
             Invalidate(ClientRectangle);
         }
 
-        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); _gridFocus = true; Invalidate(ClientRectangle); }
-        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); _gridFocus = false; Invalidate(ClientRectangle); }
+        protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); _gridFocus = true; UpdatePillTarget(); Invalidate(ClientRectangle); }
+        protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); _gridFocus = false; UpdatePillTarget(); Invalidate(ClientRectangle); }
 
         public void ScrollBy(float dy)
         {
@@ -369,6 +640,7 @@ namespace QuickLaunch
             _selected = index;
             if (old >= 0) Invalidate(DispRect(old));
             if (_selected >= 0) Invalidate(DispRect(_selected));
+            UpdatePillTarget();
             if (notify && SelectionChanged != null) SelectionChanged(this, EventArgs.Empty);
         }
 
@@ -383,7 +655,7 @@ namespace QuickLaunch
         {
             if (_items.Count == 0) return;
             _kbdNav = true;
-            if (_selected < 0) { SetSelected(0, true); EnsureVisible(0); return; }
+            if (_selected < 0) { SetSelected(0, true); UpdatePillTarget(); EnsureVisible(0); return; }
             int col = _selected % _cols, row = _selected / _cols;
             col += dx; row += dy;
             if (col < 0) col = 0;
@@ -392,6 +664,7 @@ namespace QuickLaunch
             int idx = row * _cols + col;
             if (idx >= _items.Count) idx = _items.Count - 1;
             SetSelected(idx, true);
+            UpdatePillTarget();
             EnsureVisible(idx);
         }
 
@@ -432,14 +705,41 @@ namespace QuickLaunch
                 scrolled = true;
                 changed = true;
             }
+
+            bool pillMoved = false;
+            if (_pillX.Step(now)) pillMoved = true;
+            if (_pillY.Step(now)) pillMoved = true;
+            if (_pillW.Step(now)) pillMoved = true;
+            if (_pillH.Step(now)) pillMoved = true;
+            if (_pillAlpha.Step(now)) pillMoved = true;
+            if (_pillR.Step(now)) pillMoved = true;
+            if (_pillG.Step(now)) pillMoved = true;
+            if (_pillB.Step(now)) pillMoved = true;
+            if (pillMoved)
+            {
+                if (!scrolled) InvalidatePillRegion();
+                changed = true;
+            }
+
+            if (_cascadeActive)
+            {
+                Invalidate(ClientRectangle);
+                scrolled = true;
+                changed = true;
+                if (now - _cascadeStartMs >= 400)
+                    _cascadeActive = false;
+            }
+
             for (int i = 0; i < _fx.Count; i++)
             {
                 bool c = false;
                 if (_fx[i].Hover.Step(now)) c = true;
-                if (_fx[i].Scale.Step(now)) c = true;
                 if (_fx[i].Lift.Step(now)) c = true;
                 if (_fx[i].IconScale.Step(now)) c = true;
+                if (_fx[i].TiltX.Step(now)) c = true;
+                if (_fx[i].TiltY.Step(now)) c = true;
                 if (_fx[i].Ripple.Step(now)) c = true;
+                if (_fx[i].Burst.Step(now)) c = true;
                 if (c)
                 {
                     // 每张正在动效中的卡片都必须独立标记重绘，绝不可因上一张卡片已触发 changed 而跳过！
@@ -455,6 +755,13 @@ namespace QuickLaunch
             return changed;
         }
 
+        private static int ClampByte(float v)
+        {
+            if (v <= 0f) return 0;
+            if (v >= 255f) return 255;
+            return (int)Math.Round(v);
+        }
+
         // ------------------------------------------------------------ 绘制 ---
         protected override void OnPaint(PaintEventArgs e)
         {
@@ -462,32 +769,95 @@ namespace QuickLaunch
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
 
+            PaintGridStageBase(g);
+
             if (_items.Count == 0)
             {
                 PaintEmpty(g);
+                PaintGridStageRim(g);
                 PaintBar(g);
                 return;
             }
 
-            Rectangle clip = e.ClipRectangle;
-            int rowH = Math.Max(1, _th + _gap);
-            int off = ScrollOffset;
-            int firstRow = Math.Max(0, (off + clip.Top - _pad) / rowH - 1);
-            int lastRow = Math.Min(RowCount() - 1, (off + clip.Bottom - _pad) / rowH + 1);
-            int first = Math.Max(0, firstRow * _cols);
-            int last = Math.Min(_items.Count - 1, (lastRow + 1) * _cols - 1);
-
-            // 先绘普通卡片，最后顶层绘制当前悬停卡片，保证微放大与环境光晕浮于邻卡之上永不被裁
-            int deferHover = -1;
-            for (int i = first; i <= last; i++)
+            Rectangle sr = StageRect();
+            GraphicsState stageSt = g.Save();
+            try
             {
-                Rectangle disp = DispRect(i);
-                if (!disp.IntersectsWith(clip)) continue;
-                if (i == _hover) { deferHover = i; continue; }
-                PaintCell(g, i);
-            }
-            if (deferHover >= 0) PaintCell(g, deferHover);
+                if (!Tok.G.Opaque && sr.Width > 32 && sr.Height > 32)
+                {
+                    using (GraphicsPath sc = Tok.Squircle(Rectangle.Inflate(sr, -2, -2), Tok.Px(24)))
+                        g.SetClip(sc, CombineMode.Intersect);
+                }
 
+                Rectangle clip = e.ClipRectangle;
+                int rowH = Math.Max(1, _th + _gap);
+                int off = ScrollOffset;
+                int firstRow = Math.Max(0, (off + clip.Top - _pad) / rowH - 1);
+                int lastRow = Math.Min(RowCount() - 1, (off + clip.Bottom - _pad) / rowH + 1);
+                int first = Math.Max(0, firstRow * _cols);
+                int last = Math.Min(_items.Count - 1, (lastRow + 1) * _cols - 1);
+
+                // 1) 绘制可见软件图标（悬停图标最后绘于顶层，保留 100% 原色与 3D 视差微倾）
+                int deferHover = -1;
+                for (int i = first; i <= last; i++)
+                {
+                    Rectangle disp = DispRect(i);
+                    if (!disp.IntersectsWith(clip)) continue;
+                    if (i == _hover) { deferHover = i; continue; }
+                    PaintCell(g, i);
+                }
+                if (deferHover >= 0) PaintCell(g, deferHover);
+
+                // 2) 真·光学折射游走液态玻璃光垫（严格复刻参考图：滑过相邻图标边缘时实时折射弯曲 + 虹彩 RGB 色散，落定后居中图标保持锐利）
+                float pillA = Math.Max(0f, Math.Min(1f, _pillAlpha.Value));
+                if (pillA > 0.01f && !Tok.G.Opaque)
+                {
+                    RectangleF pillF = CurrentPillRectF();
+                    _lastPillDirty = Rectangle.Inflate(Rectangle.Round(pillF), Tok.Px(30), Tok.Px(30));
+                    int margin = Tok.Px(26);
+                    Rectangle srcR = Rectangle.Inflate(Rectangle.Round(pillF), margin, margin);
+                    srcR.Intersect(ClientRectangle);
+                    if (srcR.Width > 8 && srcR.Height > 8)
+                    {
+                        if (_pillSceneBmp == null || _pillSceneBmp.Width < srcR.Width || _pillSceneBmp.Height < srcR.Height)
+                        {
+                            if (_pillSceneBmp != null) { try { _pillSceneBmp.Dispose(); } catch { } }
+                            _pillSceneBmp = new Bitmap(Math.Max(srcR.Width, 240), Math.Max(srcR.Height, 240), PixelFormat.Format32bppRgb);
+                        }
+
+                        using (Graphics pg = Graphics.FromImage(_pillSceneBmp))
+                        {
+                            pg.SmoothingMode = SmoothingMode.AntiAlias;
+                            pg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                            pg.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                            pg.TranslateTransform(-srcR.X, -srcR.Y);
+                            PaintControlBg(pg);
+                            PaintGridStageBase(pg);
+
+                            int pFirstRow = Math.Max(0, (off + srcR.Top - _pad) / rowH - 1);
+                            int pLastRow = Math.Min(RowCount() - 1, (off + srcR.Bottom - _pad) / rowH + 1);
+                            int pFirst = Math.Max(0, pFirstRow * _cols);
+                            int pLast = Math.Min(_items.Count - 1, (pLastRow + 1) * _cols - 1);
+                            int pHover = -1;
+                            for (int i = pFirst; i <= pLast; i++)
+                            {
+                                if (!DispRect(i).IntersectsWith(srcR)) continue;
+                                if (i == _hover) { pHover = i; continue; }
+                                PaintCell(pg, i);
+                            }
+                            if (pHover >= 0) PaintCell(pg, pHover);
+                        }
+
+                        RectangleF localPillF = new RectangleF(pillF.X - srcR.X, pillF.Y - srcR.Y, pillF.Width, pillF.Height);
+                        PointF localPtr = new PointF(_ptr.X - srcR.X, _ptr.Y - srcR.Y);
+                        Color amb = Color.FromArgb(255, ClampByte(_pillR.Value), ClampByte(_pillG.Value), ClampByte(_pillB.Value));
+                        LiquidLens.DrawRefractingGlidingPill(g, _pillSceneBmp, localPillF, Tok.Px(26), amb, pillA, Tok.P.IsDark, false, _hasPtr, localPtr, srcR.X, srcR.Y);
+                    }
+                }
+            }
+            finally { g.Restore(stageSt); }
+
+            PaintGridStageRim(g);
             PaintBar(g);
         }
 
@@ -495,146 +865,116 @@ namespace QuickLaunch
         {
             AppItem it = _items[i];
             CellFx fx = _fx[i];
-            float hov = fx.Hover.Value;
-            float sc = fx.Scale.Value;
-            int liftY = (int)Math.Round(Tok.Pf(fx.Lift.Value));
+            float cas = CascadeProgress(i);
+            if (cas <= 0.01f) return;
 
-            Rectangle baseRect = CardRect(i);
-            int dw = (int)Math.Round(baseRect.Width * (sc - 1f) * 0.5f);
-            int dh = (int)Math.Round(baseRect.Height * (sc - 1f) * 0.5f);
-            Rectangle card = new Rectangle(baseRect.X - dw, baseRect.Y - dh + liftY,
-                Math.Max(8, baseRect.Width + dw * 2), Math.Max(8, baseRect.Height + dh * 2));
+            float hov = Math.Max(0f, Math.Min(1f, fx.Hover.Value));
+            float isc = fx.IconScale.Value * (0.86f + 0.14f * cas);
+            int liftY = (int)Math.Round(Tok.Pf(fx.Lift.Value) + (1f - cas) * Tok.Pf(12f));
 
-            bool sel = (i == _selected);
-            bool showKeySel = sel && _kbdNav && _gridFocus && i != _hover;
-            int cardRad = Tok.Px(16);
+            Rectangle card = CardRect(i);
+            int baseX = card.X + (card.Width - _iconSize) / 2;
+            int baseY = card.Y + Tok.Px(12) + liftY;
+            Rectangle baseIconBox = new Rectangle(baseX, baseY, _iconSize, _iconSize);
+
+            int iconW = Math.Max(8, (int)Math.Round(_iconSize * isc));
+            int ix = card.X + (card.Width - iconW) / 2;
+            int iy = baseY - (iconW - _iconSize) / 2;
+            Rectangle iconBox = new Rectangle(ix, iy, iconW, iconW);
+            int iconRad = Math.Max(Tok.Px(6), (int)Math.Round(iconW * 0.235f));
+
             Color glowTone = it.GlowColor.IsEmpty ? Color.White : it.GlowColor;
 
-            // 1) 超透连续圆角（Squircle）液态玻璃卡片：悬停时融入图标主色微光与柔亮抬升，绝无刺眼蓝框
-            float elev = Math.Max(hov, showKeySel ? 0.55f : 0f);
-            float topA, botA;
-            if (Tok.P.IsDark)
+            // 1) 方案 B：100% 零变形原色连续圆角图标 + 预缓存柔光阴影 + 悬停 3D 视差微倾与斜向镜面扫光
+            Bitmap iconBmp = it.Icon;
+            if (!Tok.G.Opaque)
             {
-                topA = 0.105f + 0.115f * elev;
-                botA = 0.024f + 0.055f * elev;
+                LiquidLens.DrawSpatialGlassIcon(g, iconBmp, it.Kind, baseIconBox, _iconSize, glowTone,
+                    Tok.P.IsDark, false, isc, hov, fx.TiltX.Value, fx.TiltY.Value, fx.Ripple);
+                if (fx.Burst.Busy)
+                    LiquidLens.DrawLaunchBurst(g, new RectangleF(iconBox.X, iconBox.Y, iconBox.Width, iconBox.Height), iconRad, fx.Burst.Value, glowTone, Tok.P.IsDark);
             }
             else
             {
-                topA = 0.44f + 0.24f * elev;
-                botA = 0.16f + 0.16f * elev;
-            }
-
-            Color glassTint = elev > 0.01f
-                ? Tok.Mix(Color.White, glowTone, (Tok.P.IsDark ? 0.18f : 0.10f) * elev)
-                : Color.White;
-            bool ptrIn = _hasPtr && i == _hover;
-            Tok.LiquidGlass(g, card, cardRad, true, topA, botA, glassTint,
-                Tok.G.ShadowLevel, Tok.G.ShadowAlpha * (0.60f + 0.85f * elev),
-                ptrIn, _ptr, hov * 1.15f);
-
-            // 2) 点击玻璃涟漪 + 高级 Apple 液态结晶流光边缘（光标跟随折射高光，彻底取代蓝色条带）
-            using (GraphicsPath cardPath = Tok.Squircle(card, cardRad))
-            {
-                if (fx.Ripple.Active) Tok.DrawRipple(g, cardPath, card, fx.Ripple);
-            }
-
-            if (hov > 0.01f)
-            {
-                PointF rimPt = ptrIn ? _ptr : new PointF(card.X + card.Width * 0.5f, card.Y + card.Height * 0.15f);
-                Tok.DrawDirectionalRim(g, card, cardRad, true, rimPt, hov, glowTone);
-            }
-            else if (showKeySel)
-            {
-                // 仅键盘方向键导航时显示低调的珍珠白液态细光环
-                Color keyRim = Tok.Alpha(Color.White, Tok.P.IsDark ? 0.56f : 0.92f);
-                Tok.StrokeSquircle(g, card, cardRad, keyRim, Math.Max(1.25f, Tok.Pf(1.4f)));
-            }
-
-            // 3) 连续圆角放大图标 + 主色环境光晕（抗锯齿 TextureBrush 连续圆角裁剪，零锯齿、零切缝）
-            float isc = fx.IconScale.Value;
-            int iconW = Math.Max(8, (int)Math.Round(_iconSize * isc));
-            int ix = card.X + (card.Width - iconW) / 2;
-            int iy = card.Y + Tok.Px(8) - (iconW - _iconSize) / 2;
-            Rectangle iconBox = new Rectangle(ix, iy, iconW, iconW);
-            int iconRad = Math.Max(Tok.Px(6), (int)Math.Round(iconW * 0.23f));
-
-            Color haloColor = it.GlowColor.IsEmpty ? Tok.P.AccentRing : it.GlowColor;
-            Tok.DrawHalo(g, iconBox, haloColor, 0.32f + 0.48f * hov);
-
-            Bitmap iconBmp = it.Icon;
-            bool drewIcon = false;
-            if (iconBmp != null)
-            {
-                try
+                if (i == _hover || (i == _selected && _kbdNav && _gridFocus))
                 {
-                    int iw = iconBmp.Width;
-                    int ih = iconBmp.Height;
-                    if (iw > 0 && ih > 0)
-                    {
-                        using (GraphicsPath sq = Tok.Squircle(iconBox, iconRad))
-                        using (TextureBrush tb = new TextureBrush(iconBmp, WrapMode.Clamp))
-                        {
-                            tb.TranslateTransform(iconBox.X, iconBox.Y);
-                            tb.ScaleTransform(iconBox.Width / (float)iw, iconBox.Height / (float)ih);
-                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                            g.FillPath(tb, sq);
-
-                            // 图标表面微妙顶光质感
-                            if (!Tok.G.Opaque)
-                            {
-                                using (LinearGradientBrush gloss = new LinearGradientBrush(
-                                    new Point(iconBox.X, iconBox.Y), new Point(iconBox.X, iconBox.Bottom),
-                                    Tok.Alpha(Color.White, 0.22f), Tok.Alpha(Color.White, 0f)))
-                                {
-                                    ColorBlend cb = new ColorBlend(3);
-                                    cb.Colors = new Color[] { Tok.Alpha(Color.White, 0.20f), Tok.Alpha(Color.White, 0f), Tok.Alpha(Color.Black, 0.08f) };
-                                    cb.Positions = new float[] { 0f, 0.45f, 1f };
-                                    gloss.InterpolationColors = cb;
-                                    g.FillPath(gloss, sq);
-                                }
-                            }
-                        }
-                        drewIcon = true;
-                    }
+                    Tok.FillSquircle(g, card, Tok.Px(14), Tok.P.Sunken);
+                    Tok.StrokeSquircle(g, card, Tok.Px(14), Tok.P.Divider, 1f);
                 }
-                catch { drewIcon = false; }
-            }
-            if (!drewIcon)
-            {
-                PaintKindGlyph(g, iconBox, iconRad, it.Kind);
+                bool drewIcon = false;
+                if (iconBmp != null)
+                {
+                    try
+                    {
+                        int iw = iconBmp.Width;
+                        int ih = iconBmp.Height;
+                        if (iw > 0 && ih > 0)
+                        {
+                            using (GraphicsPath sq = Tok.Squircle(iconBox, iconRad))
+                            using (TextureBrush tb = new TextureBrush(iconBmp, WrapMode.Clamp))
+                            {
+                                tb.TranslateTransform(iconBox.X, iconBox.Y);
+                                tb.ScaleTransform(iconBox.Width / (float)iw, iconBox.Height / (float)ih);
+                                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                                g.FillPath(tb, sq);
+                            }
+                            drewIcon = true;
+                        }
+                    }
+                    catch { drewIcon = false; }
+                }
+                if (!drewIcon)
+                {
+                    PaintKindGlyph(g, iconBox, iconRad, it.Kind);
+                }
             }
 
-            // 4) 名称（最多两行，居中，紧贴图标减少留白）
+            // 2) 名称（GDI+ 抗锯齿绘制，严格响应 TranslateTransform，确保光学游走光垫经过时完整折射且绝不吞字！）
             if (_showLabels && _labelH > 0)
             {
-                int labelTop = card.Y + Tok.Px(8) + _iconSize + Tok.Px(5);
-                Rectangle tr = new Rectangle(card.X + Tok.Px(6), labelTop,
-                    Math.Max(4, card.Width - Tok.Px(12)), _labelH);
+                int labelTop = card.Y + Tok.Px(12) + _iconSize + Tok.Px(6) + (int)Math.Round(liftY * 0.30f);
+                RectangleF tr = new RectangleF(card.X + Tok.Px(2), labelTop,
+                    Math.Max(4, card.Width - Tok.Px(4)), _labelH);
                 Color fg = it.Ok ? Tok.P.TextPrimary : Tok.P.Danger;
-                TextRenderer.DrawText(g, it.Name, _labelFont, tr, fg,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.Top |
-                    TextFormatFlags.WordBreak | TextFormatFlags.WordEllipsis | TextFormatFlags.NoPadding);
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                using (StringFormat sf = new StringFormat(StringFormatFlags.LineLimit))
+                {
+                    sf.Alignment = StringAlignment.Center;
+                    sf.LineAlignment = StringAlignment.Near;
+                    sf.Trimming = StringTrimming.EllipsisWord;
+                    using (SolidBrush br = new SolidBrush(fg))
+                        g.DrawString(it.Name, _labelFont, br, tr, sf);
+                }
             }
 
-            // 5) 收藏星标
+            // 3) 收藏星标（GDI+ 绘制，同步进折射层）
             if (it.Fav)
             {
                 int d = Tok.Px(15);
-                TextRenderer.DrawText(g, "\uE735", Tok.FIcon,
-                    new Rectangle(card.Right - d - Tok.Px(5), card.Y + Tok.Px(5), d, d),
-                    Tok.P.AccentRing,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                RectangleF sr = new RectangleF(iconBox.Right - d + Tok.Px(3), iconBox.Y - Tok.Px(3), d, d);
+                using (StringFormat sf = new StringFormat(StringFormatFlags.NoClip | StringFormatFlags.NoWrap))
+                {
+                    sf.Alignment = StringAlignment.Center;
+                    sf.LineAlignment = StringAlignment.Center;
+                    using (SolidBrush br = new SolidBrush(Tok.H("#FFD60A")))
+                        g.DrawString("\uE735", Tok.FIcon, br, sr, sf);
+                }
             }
 
-            // 6) 目标失效徽标
+            // 4) 目标失效徽标
             if (!it.Ok)
             {
                 int d = Tok.Px(16);
-                int dx = it.Fav ? Tok.Px(24) : Tok.Px(6);
-                Rectangle badge = new Rectangle(card.Right - d - dx, card.Y + Tok.Px(6), d, d);
+                int dx = it.Fav ? Tok.Px(18) : -Tok.Px(3);
+                Rectangle badge = new Rectangle(iconBox.Right - d - dx, iconBox.Y - Tok.Px(3), d, d);
                 Tok.FillRound(g, badge, d / 2, Tok.P.Warning);
-                TextRenderer.DrawText(g, "!", Tok.FMicro, badge, Tok.P.OnAccent,
-                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+                using (StringFormat sf = new StringFormat(StringFormatFlags.NoClip | StringFormatFlags.NoWrap))
+                {
+                    sf.Alignment = StringAlignment.Center;
+                    sf.LineAlignment = StringAlignment.Center;
+                    using (SolidBrush br = new SolidBrush(Tok.P.OnAccent))
+                        g.DrawString("!", Tok.FMicro, br, new RectangleF(badge.X, badge.Y, badge.Width, badge.Height), sf);
+                }
             }
         }
 
